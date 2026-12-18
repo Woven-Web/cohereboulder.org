@@ -21,6 +21,7 @@
 // (the admin session is seeded as in scripts/admin-events-e2e.mjs)
 
 import { chromium } from "playwright";
+import { signInBrowser } from "./lib/e2e-auth.mjs";
 
 const target = process.argv[2];
 const adminToken = process.argv[3];
@@ -40,10 +41,8 @@ const browser = await chromium.launch();
 const pages = [];
 async function persona(cookieValue, { admin = false, viewport = { width: 1280, height: 900 } } = {}) {
   const context = await browser.newContext({ baseURL: target, viewport });
-  const cookies = [];
-  if (cookieValue) cookies.push({ name: "__Host-rs_session", value: cookieValue, domain: "127.0.0.1", path: "/", secure: true, httpOnly: true, sameSite: "Lax" });
-  if (admin) cookies.push({ name: "cohere_session", value: adminToken, url: target, httpOnly: true, sameSite: "Lax" });
-  if (cookies.length) await context.addCookies(cookies);
+  if (cookieValue) await signInBrowser(context, target, cookieValue);
+  if (admin) await context.addCookies([{ name: "cohere_session", value: adminToken, url: target, httpOnly: true, sameSite: "Lax" }]);
   const page = await context.newPage();
   page.on("pageerror", (e) => fail(`uncaught page error — ${e}`));
   pages.push(page);

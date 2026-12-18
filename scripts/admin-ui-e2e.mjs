@@ -13,6 +13,7 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright";
+import { signInBrowser } from "./lib/e2e-auth.mjs";
 
 const [target] = process.argv.slice(2);
 if (!target) {
@@ -38,7 +39,7 @@ const host = new URL(target).hostname;
 
 async function visitor(browser, session, viewport) {
   const context = await browser.newContext({ viewport });
-  if (session) await context.addCookies([{ name: "__Host-rs_session", value: session, domain: host, path: "/", secure: true, httpOnly: true, sameSite: "Lax" }]);
+  if (session) await signInBrowser(context, target, session);
   return { context, page: await context.newPage() };
 }
 

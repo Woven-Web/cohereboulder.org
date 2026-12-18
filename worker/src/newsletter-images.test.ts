@@ -11,7 +11,7 @@ vi.mock("./auth", async (original) => ({ ...(await original<typeof import("./aut
 import worker from "./index";
 import { newsletterMessage, renderNewsletterBody, newsletterPlainText } from "./newsletter";
 import { checkImage, cleanAlt, ownImage, sniffImage, NEWSLETTER_IMAGE_MAX_BYTES } from "./newsletter-images";
-import { testD1, testKV } from "./test-d1";
+import { seedTechneSession, testD1, testKV } from "./test-d1";
 
 const BASE = "https://cohereboulder.org";
 const SCENE = "did:plc:scene";
@@ -95,15 +95,15 @@ describe("upload", () => {
     expect(rows()).toBe(0);
   });
 
-  it("refuses a regenOS member below builder", async () => {
+  it("refuses a Techne member below builder", async () => {
     env = { ...env, ADMIN_EMAIL_LOGIN: "false", REGENOS_BASE_URL: "https://regenos.test", REGENOS_COLLECTIVE_DID: SCENE, REGENOS_SERVICE_TOKEN: "svc" } as typeof env;
+    const cookie = await seedTechneSession(env.cohere, { did: "did:plc:m", handle: "m.techne.town" });
     vi.stubGlobal("fetch", vi.fn(async (input: string) => {
       const u = String(input);
-      if (u.includes("getSession")) return Response.json({ did: "did:plc:m", handle: "m.test", kind: "user" });
-      if (u.includes("getSceneMembers")) return Response.json({ members: [{ did: "did:plc:m", handle: "m.test", role: "member" }] });
+      if (u.includes("getSceneMembers")) return Response.json({ members: [{ did: "did:plc:m", handle: "m.techne.town", role: "member" }] });
       return Response.json({}, { status: 404 });
     }));
-    const res = await upload(png(800, 600), "image/png", "x", { Cookie: "__Host-rs_session=abc" });
+    const res = await upload(png(800, 600), "image/png", "x", { Cookie: cookie });
     expect(res.status).toBe(403);
     expect(rows()).toBe(0);
     vi.unstubAllGlobals();

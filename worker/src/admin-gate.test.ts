@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("cloudflare:email", () => ({ EmailMessage: class {} }));
 vi.hoisted(() => { vi.stubGlobal("caches", { default: { delete: vi.fn() } }); });
 import { notOrganizerPage, canManageAccess, emailLoginEnabled, resolveAdminAccess, sessionMailbox } from "./admin-gate";
+import { seedTechneSession, testD1 } from "./test-d1";
 
 const BASE = "https://regenos.test";
 const SCENE = "did:plc:scene";
@@ -28,10 +29,9 @@ function ttlKV() {
   };
 }
 
-// Roster and sessions the fake regenOS answers from; tests mutate them.
+let db: ReturnType<typeof testD1>;
 let roster: Record<string, { handle: string; role: string }>;
-let sessions: Record<string, { did: string; handle: string } | null>;
-let contact: Record<string, string>;
+let cookies: Record<string, string>;
 const calls: { url: URL; cookie: string | null; auth: string | null }[] = [];
 
 function fakeRegenos(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
@@ -40,19 +40,9 @@ function fakeRegenos(input: RequestInfo | URL, init?: RequestInit): Promise<Resp
   calls.push({ url, cookie: headers.get("Cookie"), auth: headers.get("Authorization") });
   const reply = (data: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify(data), { status }));
   const nsid = url.pathname.replace("/xrpc/", "");
-  const rs = /__Host-rs_session=([^;]+)/.exec(headers.get("Cookie") ?? "")?.[1];
-  if (nsid === "social.scenius.getSession") {
-    const s = rs ? sessions[rs] : null;
-    return reply(s ? { ...s, kind: "user" } : {});
-  }
   if (nsid === "social.scenius.getSceneMembers") {
     if (headers.get("Authorization") !== "Bearer svc") return reply({ error: "NotAuthorized" }, 403);
     return reply({ members: Object.entries(roster).map(([did, m]) => ({ did, kind: "person", ...m })), steward: true });
-  }
-  if (nsid === "social.scenius.getMyContactPref") {
-    const s = rs ? sessions[rs] : null;
-    const address = s ? contact[s.did] : undefined;
-    return reply({ channels: address ? [{ kind: "email", address, verified: true }] : [] });
   }
   return reply({ error: "NotFound" }, 404);
 }
@@ -60,7 +50,7 @@ function fakeRegenos(input: RequestInfo | URL, init?: RequestInit): Promise<Resp
 function makeEnv(extra: Record<string, unknown> = {}) {
   return {
     COHERE_AUTH: ttlKV(),
-    cohere: {},
+    cohere: db,
     REGENOS_BASE_URL: BASE,
     REGENOS_LOGIN_ENABLED: "true",
     REGENOS_COLLECTIVE_DID: SCENE,
@@ -70,25 +60,25 @@ function makeEnv(extra: Record<string, unknown> = {}) {
 }
 
 const req = (cookie?: string) => new Request("https://cohereboulder.org/admin", { headers: cookie ? { Cookie: cookie } : {} });
-const rs = (value: string) => `__Host-rs_session=${value}`;
+const rs = (who: string) => cookies[who] ?? `__Host-cohere_techne=expired-session-token-00000000000000000000`;
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date("2026-10-09T12:00:00Z"));
   calls.length = 0;
+  db = testD1(["../schema.sql"]);
   roster = {
     "did:plc:st": { handle: "sam.mock.test", role: "steward" },
     "did:plc:bu": { handle: "rosa.mock.test", role: "builder" },
     "did:plc:me": { handle: "mel.mock.test", role: "member" },
   };
-  sessions = {
-    st: { did: "did:plc:st", handle: "sam.mock.test" },
-    bu: { did: "did:plc:bu", handle: "rosa.mock.test" },
-    me: { did: "did:plc:me", handle: "mel.mock.test" },
-    out: { did: "did:plc:out", handle: "otto.mock.test" },
-    gone: null,
+  cookies = {
+    st: await seedTechneSession(db, { did: "did:plc:st", handle: "sam.mock.test" }),
+    bu: await seedTechneSession(db, { did: "did:plc:bu", handle: "rosa.mock.test", email: "rosa@cohere.test", emailConfirmed: true }),
+    me: await seedTechneSession(db, { did: "did:plc:me", handle: "mel.mock.test" }),
+    out: await seedTechneSession(db, { did: "did:plc:out", handle: "otto.mock.test" }),
+    gone: await seedTechneSession(db, { did: "did:plc:gone", handle: "gone.mock.test", expiresAt: "2026-10-01T00:00:00Z" }),
   };
-  contact = { "did:plc:bu": "Rosa@Cohere.test" };
   vi.stubGlobal("fetch", vi.fn(fakeRegenos));
 });
 afterEach(() => {
@@ -96,7 +86,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("portal gate from the regenOS scene role", () => {
+describe("portal gate from the Techne scene role", () => {
   it("lets a steward in, with access management", async () => {
     const result = await resolveAdminAccess(makeEnv(), req(rs("st")));
     expect(result.state).toBe("organizer");
@@ -129,11 +119,11 @@ describe("portal gate from the regenOS scene role", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("answers signedOut for an expired regenOS session", async () => {
+  it("answers signedOut for an expired Techne session", async () => {
     expect(await resolveAdminAccess(makeEnv(), req(rs("gone")))).toEqual({ state: "signedOut" });
   });
 
-  it("fails closed when regenOS is unreachable or the service token is missing", async () => {
+  it("fails closed when scene roster is unreachable or the service token is missing", async () => {
     vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new Error("down"))));
     expect((await resolveAdminAccess(makeEnv(), req(rs("st")))).state).toBe("signedOut");
     vi.stubGlobal("fetch", vi.fn(fakeRegenos));
@@ -176,7 +166,7 @@ describe("roster pagination", () => {
 });
 
 describe("caching", () => {
-  it("asks regenOS once per 60 seconds, then re-checks the role", async () => {
+  it("checks the roster once per 60 seconds, then re-checks the role", async () => {
     const env = makeEnv();
     await resolveAdminAccess(env, req(rs("bu")));
     const first = calls.length;
@@ -191,10 +181,10 @@ describe("caching", () => {
     expect(await resolveAdminAccess(env, req(rs("bu")))).toMatchObject({ state: "notOrganizer", role: "member" });
   });
 
-  it("refuses an expired regenOS session once the cache lapses", async () => {
+  it("refuses a deleted/expired session once the cache lapses", async () => {
     const env = makeEnv();
     expect((await resolveAdminAccess(env, req(rs("st")))).state).toBe("organizer");
-    sessions.st = null;
+    db.raw.prepare("DELETE FROM techne_web_sessions WHERE did = 'did:plc:st'").run();
     vi.advanceTimersByTime(61_000);
     expect((await resolveAdminAccess(env, req(rs("st")))).state).toBe("signedOut");
   });
@@ -202,20 +192,18 @@ describe("caching", () => {
   it("never stores the raw cookie value in KV keys", async () => {
     const env = makeEnv();
     await resolveAdminAccess(env, req(rs("st")));
-    expect([...env.COHERE_AUTH.store.keys()].some((k) => k.includes("st") && k.includes("__Host"))).toBe(false);
+    const rawVal = rs("st").split("=")[1];
+    expect([...env.COHERE_AUTH.store.keys()].some((k) => k.includes(rawVal))).toBe(false);
   });
 });
 
 describe("cookies stay where they belong", () => {
-  it("sends only __Host-rs_ cookies, only to regenOS, and the bearer only on the roster read", async () => {
+  it("never sends any browser cookie to upstream hosts", async () => {
     await resolveAdminAccess(makeEnv(), req(`cohere_session=secret-admin; ${rs("bu")}; theme=dark`));
     expect(calls.length).toBeGreaterThan(0);
     for (const call of calls) {
       expect(call.url.origin).toBe(BASE);
-      expect(call.cookie ?? "").not.toContain("cohere_session");
-      expect(call.cookie ?? "").not.toContain("theme");
-      if (call.url.pathname.endsWith("getSceneMembers")) expect(call.cookie).toBeNull();
-      else expect(call.auth).toBeNull();
+      expect(call.cookie).toBeNull();
     }
   });
 });
@@ -232,9 +220,7 @@ describe("the email-code login is retired behind ADMIN_EMAIL_LOGIN", () => {
       .map((b) => b.toString(16).padStart(2, "0"))
       .join("");
     await env.COHERE_AUTH.put(`session:${hash}`, JSON.stringify(legacy));
-    (env as unknown as { cohere: unknown }).cohere = {
-      prepare: () => ({ bind: () => ({ first: async () => ({ email: legacy.email, name: legacy.name }) }) }),
-    };
+    db.raw.prepare("INSERT OR REPLACE INTO admins (email, name, added_by, created_at) VALUES (?, ?, 'test', '2026-01-01T00:00:00Z')").run(legacy.email, legacy.name);
     return env;
   }
 
@@ -244,7 +230,7 @@ describe("the email-code login is retired behind ADMIN_EMAIL_LOGIN", () => {
     expect(await resolveAdminAccess(env, req("cohere_session=tok"))).toEqual({ state: "signedOut" });
   });
 
-  it("still works for rollback when the flag is exactly \"true\"", async () => {
+  it('still works for rollback when the flag is exactly "true"', async () => {
     const env = await withLegacySession("true");
     const result = await resolveAdminAccess(env, req("cohere_session=tok"));
     expect(result.state).toBe("organizer");
@@ -253,7 +239,7 @@ describe("the email-code login is retired behind ADMIN_EMAIL_LOGIN", () => {
     expect(canManageAccess(result.session)).toBe(true);
   });
 
-  it.each(["me", "out"])("rollback also works for someone with a below-builder regenOS session (%s)", async (who) => {
+  it.each(["me", "out"])("rollback also works for someone with a below-builder Techne session (%s)", async (who) => {
     const env = await withLegacySession("true");
     const result = await resolveAdminAccess(env, req(`${rs(who)}; cohere_session=tok`));
     expect(result.state).toBe("organizer");
@@ -261,19 +247,19 @@ describe("the email-code login is retired behind ADMIN_EMAIL_LOGIN", () => {
     expect(result.session).toMatchObject({ source: "email", email: "old@cohere.test" });
   });
 
-  it("a below-builder regenOS session with no legacy session is still notOrganizer under the flag", async () => {
+  it("a below-builder Techne session with no legacy session is still notOrganizer under the flag", async () => {
     const env = await withLegacySession("true");
     expect(await resolveAdminAccess(env, req(rs("me")))).toMatchObject({ state: "notOrganizer", role: "member" });
   });
 
-  it("a below-builder regenOS session plus a cohere_session is refused when the flag is off", async () => {
+  it("a below-builder Techne session plus a cohere_session is refused when the flag is off", async () => {
     const env = await withLegacySession("false");
     expect(await resolveAdminAccess(env, req(`${rs("me")}; cohere_session=tok`))).toMatchObject({ state: "notOrganizer" });
   });
 });
 
 describe("identity", () => {
-  it("uses the verified contact email when regenOS has one, lowercased", async () => {
+  it("uses the verified contact email when Techne PDS has one", async () => {
     const result = await resolveAdminAccess(makeEnv(), req(rs("bu")));
     if (result.state !== "organizer") throw new Error("expected organizer");
     expect(result.session.email).toBe("rosa@cohere.test");

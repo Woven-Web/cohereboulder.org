@@ -14,7 +14,7 @@ import { useLook } from "@/lib/look";
 import { currentDenverDate } from "@/lib/companion";
 import { CalendarSubscribe } from "@/components/CalendarSubscribe";
 import { LumaCalendar } from "@/components/LumaCalendar";
-import { RegenosSignInPanel } from "@/components/RegenosSignInPanel";
+import { TechneSignInPanel } from "@/components/TechneSignInPanel";
 import { CommunityEventForm } from "@/components/CommunityEventForm";
 import { CalendarMonthView } from "@/components/CalendarMonthView";
 import { Button } from "@/components/ui/button";
@@ -408,7 +408,7 @@ export default function CalendarPage() {
                   {manageError && <p className="text-sm text-destructive text-center">{manageError}</p>}
                 </>
               ) : panel === "signIn" ? (
-                <RegenosSignInPanel />
+                <TechneSignInPanel />
               ) : (
                 <div className="text-center space-y-2">
                   <span className="text-sm">{tr("calendar.proposeCallout.accountPrompt")}</span>{" "}

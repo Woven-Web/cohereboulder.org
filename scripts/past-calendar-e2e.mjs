@@ -9,6 +9,7 @@
 // upcoming: what is upcoming comes first on both, and the festival stays reachable below it.
 import { mkdir } from "node:fs/promises";
 import { chromium } from "playwright";
+import { signInBrowser } from "./lib/e2e-auth.mjs";
 
 const [base, mode, shots] = process.argv.slice(2);
 if (!base || !mode) { console.error("usage: node scripts/past-calendar-e2e.mjs <wrangler-dev-url> nothing-upcoming|upcoming [shots-dir]"); process.exit(2); }
@@ -25,7 +26,7 @@ const TITLE = "COhere 2026 happened Oct 15–25";
 
 async function open(viewport, { look = "ecology", cookie, lang } = {}) {
   const context = await browser.newContext({ viewport, serviceWorkers: "block" });
-  if (cookie) await context.addCookies([{ name: "__Host-rs_session", value: cookie, domain: "127.0.0.1", path: "/", secure: true, httpOnly: true, sameSite: "Lax" }]);
+  if (cookie) await signInBrowser(context, base, cookie);
   await context.addInitScript(([l, g]) => {
     try { localStorage.setItem("cohere-look", l); if (g) localStorage.setItem("cohere-language", g); } catch { /* opaque frame */ }
   }, [look, lang]);
@@ -51,6 +52,16 @@ check((await fetch(`${base}/api/events/${encodeURIComponent("did:plc:mockscene")
 
 if (mode === "nothing-upcoming") {
   check((await (await fetch(`${base}/api/events`)).json()).events.length === 0, "the plain listing still says nothing is upcoming");
+  const icsRes = await fetch(`${base}/calendar.ics`);
+  const icsBody = await icsRes.text();
+  check(
+    icsRes.status === 200 &&
+      (icsRes.headers.get("content-type") ?? "").startsWith("text/calendar") &&
+      icsBody.startsWith("BEGIN:VCALENDAR\r\n") &&
+      icsBody.includes("SUMMARY:The Mock Invocation (Opening)") &&
+      !/^SUMMARY:TEST\r?$/im.test(icsBody),
+    "/calendar.ics serves 200 text/calendar with past-archive VEVENTs and no TEST records",
+  );
 
   // ---------------------------------------------------------------- phone
   {

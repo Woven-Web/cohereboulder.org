@@ -17,6 +17,7 @@
 
 import { chromium } from "playwright";
 import { mkdir } from "node:fs/promises";
+import { signInBrowser } from "./lib/e2e-auth.mjs";
 
 const target = process.argv[2];
 if (!target) {
@@ -42,10 +43,10 @@ async function localContext() {
   // "every upcoming date" view whatever day this runs (and after the gathering ends).
   // setSystemTime, not setFixedTime: this lane waits out a query's staleTime, so time must keep flowing.
   await ctx.clock.setSystemTime(new Date("2026-10-01T18:00:00Z"));
-  // All browser API traffic belongs on the local Worker. External media is
+  // All browser API & mock OAuth traffic belongs on loopback. External media is
   // not under test and must never make this lane depend on third-party hosts.
   await ctx.route("**/*", route => {
-    if (new URL(route.request().url()).origin === new URL(target).origin) return route.continue();
+    if (new URL(route.request().url()).hostname === "127.0.0.1") return route.continue();
     return route.fulfill({ contentType: "text/html", body: "" });
   });
   return ctx;
@@ -87,7 +88,7 @@ try {
     // Each page is checked in English, then Spanish: start every load in English (the site now remembers a choice).
     await displayPage.addInitScript(() => { try { localStorage.removeItem("cohere-language"); } catch { /* opaque frame */ } });
     await displayPage.route("**/xrpc/social.scenius.getSession", route => route.fulfill({
-      json: { did: "did:plc:display", handle: "aaron.scenius.social", kind: "user" },
+      json: { did: "did:plc:display", handle: "aaron.techne.town", kind: "user" },
     }));
     await displayPage.route("**/api/me/registration", route => route.fulfill({ json: { registered: null } }));
     await displayPage.route("**/api/events/*/ev-seed1", async route => {
@@ -96,77 +97,76 @@ try {
       data.event.hostName = "host.scenius.social";
       await route.fulfill({ json: data });
     });
-    for (const path of ["/", "/events", "/board", "/register", "/events/did:plc:mockscene/ev-seed1", "/login"]) {
+    for (const path of ["/", "/events", "/board", "/register", "/events/did:plc:mockscene/ev-seed1"]) {
       await displayPage.goto(new URL(path, target).href, { waitUntil: "networkidle" });
-      if (path === "/login") await displayPage.getByLabel("Handle", { exact: true }).fill("aaron");
       for (const language of ["en", "es"]) {
         if (language === "es") await displayPage.getByRole("button", { name: /^(En\/Es|Es)$/ }).click();
         if (path.includes("ev-seed1")) await displayPage.getByText(language === "en" ? "Hosted by host" : "Organizado por host", { exact: true }).waitFor();
         for (const width of [390, 1280]) {
           await displayPage.setViewportSize({ width, height: 844 });
-          if (/scenius\.social/i.test(await displayPage.evaluate(() => document.body.innerText))) throw new Error(`Hosted suffix visible on ${path}, ${language}, ${width}`);
-          if (path === "/login" && !await displayPage.locator("#handle-preview").textContent().then(text => text.endsWith("aaron"))) throw new Error("Handle preview did not show the short handle");
-          if (path === "/" || path === "/login") {
-            if (path === "/") {
-              if (width === 390) await displayPage.getByRole("button", { name: language === "en" ? "Open menu" : "Abrir menú", exact: true }).click();
-              else {
-                const account = displayPage.getByRole("button", { name: "aaron", exact: true });
-                if (await account.getAttribute("title") !== "aaron") throw new Error("Account tooltip contains full handle");
-                await account.click();
-              }
-              if (/scenius\.social/i.test(await displayPage.evaluate(() => document.body.innerText))) throw new Error("Hosted suffix visible in account menu");
+          const bodyText = await displayPage.evaluate(() => document.body.innerText);
+          if (/scenius\.social|techne\.town/i.test(bodyText)) throw new Error(`Hosted suffix visible on ${path}, ${language}, ${width}`);
+          if (path === "/") {
+            if (width === 390) await displayPage.getByRole("button", { name: language === "en" ? "Open menu" : "Abrir menú", exact: true }).click();
+            else {
+              const account = displayPage.getByRole("button", { name: "aaron", exact: true });
+              if (await account.getAttribute("title") !== "aaron") throw new Error("Account tooltip contains full handle");
+              await account.click();
             }
-            if (shots) await displayPage.screenshot({ path: `${shots}/${path === "/" ? "header" : "handle-choice"}-${language}-${width}.png`, animations: "disabled" });
-            if (path === "/") {
-              if (width === 390) await displayPage.getByRole("button", { name: language === "en" ? "Close menu" : "Cerrar menú", exact: true }).click();
-              else await displayPage.keyboard.press("Escape");
-            }
+            if (/scenius\.social|techne\.town/i.test(await displayPage.evaluate(() => document.body.innerText))) throw new Error("Hosted suffix visible in account menu");
+            if (shots) await displayPage.screenshot({ path: `${shots}/header-${language}-${width}.png`, animations: "disabled" });
+            if (width === 390) await displayPage.getByRole("button", { name: language === "en" ? "Close menu" : "Cerrar menú", exact: true }).click();
+            else await displayPage.keyboard.press("Escape");
           }
         }
       }
     }
-    ok("hosted handles stay short on signed-in pages and signup, en/es, phone/desktop");
+    ok("hosted handles (.techne.town & .scenius.social) stay short on signed-in pages, en/es, phone/desktop");
   } finally {
     await displayContext.close();
   }
-  // Session appearance must preserve the page where the dialog opened.
-  // Stub only the session read: these routing checks make no auth writes.
+  // Session appearance via real Sign in with Techne OAuth preserves the return path.
   for (const path of ["/register", "/join/abc", "/board", "/"]) {
     const routingContext = await localContext();
     try {
       const routingPage = await routingContext.newPage();
-      let signedIn = false;
-      await routingPage.route("**/xrpc/social.scenius.getSession", route => route.fulfill({
-        json: signedIn ? { did: "did:plc:routing", handle: "routing.mock.test", kind: "user" } : {},
-      }));
-      await routingPage.route("**/xrpc/social.scenius.beginSignup", route => route.fulfill({
-        json: { stage: "checkEmail", returningUser: true },
-      }));
       await routingPage.goto(new URL(path, target).href, { waitUntil: "networkidle" });
       await routingPage.getByRole("button", { name: "Sign in", exact: true }).first().click();
-      const saved = await routingPage.evaluate(() => localStorage.getItem("cohere:returnTo"));
-      if (saved !== path) throw new Error(`Dialog did not save ${path}: ${saved}`);
       const dialog = routingPage.getByRole("dialog");
-      await dialog.getByLabel("Email").fill("routing@example.test");
-      await dialog.getByRole("button", { name: "Email me a link" }).click();
-      signedIn = true;
-      await dialog.getByRole("button", { name: /I've clicked|clicked the link/i }).click();
-      await routingPage.getByTestId("nav-handle").first().waitFor();
       const expected = path === "/" ? "/events" : path;
-      await routingPage.waitForURL(new URL(expected, target).href);
+      const hiddenReturn = await dialog.locator('input[name="returnTo"]').inputValue();
+      if (hiddenReturn !== expected) throw new Error(`Dialog returnTo for ${path} was ${hiddenReturn}, expected ${expected}`);
+      await dialog.getByTestId("techne-signin-submit").click();
+      await routingPage.locator('a[data-persona="tester.mock.test"]').waitFor({ timeout: 10_000 });
+      await routingPage.locator('a[data-persona="tester.mock.test"]').click();
+      await routingPage.waitForURL(new URL(expected, target).href, { timeout: 15_000 });
+      await routingPage.getByTestId("nav-handle").first().waitFor({ timeout: 10_000 });
       if (new URL(routingPage.url()).pathname !== expected) throw new Error(`Sign-in left ${path}`);
-      ok(`sign-in on ${path} lands on ${expected}`);
+      ok(`Sign in with Techne on ${path} lands on ${expected}`);
     } finally {
       await routingContext.close();
     }
   }
-  const metadata = await context.request.get(new URL("/oauth-client-metadata.json", target).href);
-  if (metadata.status() !== 404) throw new Error("Unimplemented OAuth metadata must return 404");
-  for (const nsid of ["beginOAuth", "oauthCallback", "respondToRequest"]) {
-    const response = await context.request.get(new URL(`/xrpc/social.scenius.${nsid}`, target).href);
-    if (response.status() !== 404) throw new Error(`Unused ${nsid} must return 404`);
+  const techneMeta = await context.request.get(new URL("/techne/client-metadata.json", target).href);
+  if (techneMeta.status() !== 200) throw new Error(`/techne/client-metadata.json answered ${techneMeta.status()}`);
+  const metaJson = await techneMeta.json();
+  if (!metaJson.dpop_bound_access_tokens || !String(metaJson.client_id).endsWith("/techne/client-metadata.json")) {
+    throw new Error(`Invalid /techne/client-metadata.json: ${JSON.stringify(metaJson)}`);
   }
-  ok("unfinished OAuth endpoints and other unused methods are not advertised or proxied");
+  const oldMetadata = await context.request.get(new URL("/oauth-client-metadata.json", target).href);
+  if (oldMetadata.status() !== 404) throw new Error("Old /oauth-client-metadata.json must return 404");
+  for (const nsid of ["beginSignup", "verifySignup", "setSignupProfile", "createCustodialAccount", "verifyEmail", "beginOAuth", "oauthCallback", "respondToRequest"]) {
+    const response = await context.request.get(new URL(`/xrpc/social.scenius.${nsid}`, target).href);
+    if (response.status() !== 404) throw new Error(`Retired/unused ${nsid} must return 404`);
+  }
+  ok("/techne/client-metadata.json is live; legacy magic-link & unused endpoints return 404");
+
+  const icsRes = await context.request.get(new URL("/calendar.ics", target).href);
+  const icsBody = await icsRes.text();
+  if (icsRes.status() !== 200 || !(icsRes.headers()["content-type"] ?? "").startsWith("text/calendar") || !icsBody.includes("SUMMARY:Seed Gathering") || /^SUMMARY:TEST\r?$/im.test(icsBody)) {
+    throw new Error(`Invalid /calendar.ics response: ${icsRes.status()}`);
+  }
+  ok("/calendar.ics serves 200 text/calendar generated by the Worker with no TEST records");
   await page.goto(new URL("/board", target).href, { waitUntil: "networkidle" });
   await page.getByRole("heading", { name: "This part of COhere is for members." }).waitFor();
   const gate = page.getByTestId("members-gate");
@@ -192,31 +192,38 @@ try {
   if (heroEmail !== 0 || footerEmail !== 1) fail(`home email fields: hero=${heroEmail} footer=${footerEmail}`);
   ok("home hero is register-only; the footer keeps the email subscribe");
   await page.goto(new URL("/calendar", target).toString(), { waitUntil: "networkidle" });
-  // The nav's Sign in opens the same regenOS sign-in in a dialog.
+  // The nav's Sign in opens the single Sign in with Techne dialog (no email form).
   await page.getByRole("button", { name: "Sign in", exact: true }).first().click();
-  await page.getByRole("dialog").getByText("Sign in or join COhere").waitFor({ timeout: 10_000 });
-  // Use the actionable close control: a visible title alone does not ensure
-  // the dialog has installed its document-level Escape listener yet.
+  await page.getByRole("dialog").getByText("Sign in to COhere").waitFor({ timeout: 10_000 });
+  if ((await page.getByRole("dialog").locator("input[type=email]").count()) !== 0) fail("sign-in dialog still renders an email input");
+  await page.getByRole("dialog").getByTestId("techne-create-submit").waitFor();
   await page.getByRole("dialog").getByRole("button", { name: "Close dialog", exact: true }).click();
   await page.getByRole("dialog").waitFor({ state: "detached" });
-  ok("nav Sign in opens the sign-in dialog");
-  await page.getByRole("button", { name: "Sign in", exact: true }).last().click();
-  // The footer's newsletter form also labels an "Email" input — target by id.
-  await page.locator("#regenos-email").fill("new@example.com");
-  await page.getByRole("button", { name: "Email me a link" }).click();
-  await page.getByText("Check your email").waitFor({ timeout: 10_000 });
-  ok("sign-in panel renders and beginSignup lands on the check-your-email state");
+  ok("nav Sign in opens the Sign in with Techne dialog with zero email inputs");
 
-  // ── 2. The emailed link: /login?token=… walks the wizard ──────────────────
-  step = "signup wizard";
-  await page.goto(new URL("/login?token=tok-good", target).toString(), {
-    waitUntil: "networkidle",
-  });
-  await page.getByText("Choose your handle").waitFor({ timeout: 10_000 });
-  await page.getByLabel("Handle").fill("tester");
-  await page.getByRole("button", { name: "Create my account" }).click();
-  await page.waitForURL("**/calendar", { timeout: 10_000 });
-  ok("verifySignup → setSignupProfile → createCustodialAccount completed");
+  // Secondary "Create an account" forwards prompt=create to Techne.
+  step = "prompt=create";
+  {
+    const createCtx = await localContext();
+    try {
+      const cp = await createCtx.newPage();
+      await cp.goto(new URL("/login", target).href, { waitUntil: "networkidle" });
+      await cp.getByTestId("techne-create-submit").click();
+      await cp.locator('body[data-prompt="create"]').waitFor({ timeout: 10_000 });
+      ok("Create an account forwards prompt=create to Techne authorize");
+    } finally {
+      await createCtx.close();
+    }
+  }
+
+  // ── 2. Sign in with Techne from /calendar ─────────────────────────────────
+  step = "techne oauth sign-in";
+  await page.getByRole("button", { name: "Sign in", exact: true }).last().click();
+  await page.getByTestId("techne-signin-submit").click();
+  await page.locator('a[data-persona="tester.mock.test"]').waitFor({ timeout: 10_000 });
+  await page.locator('a[data-persona="tester.mock.test"]').click();
+  await page.waitForURL("**/calendar", { timeout: 15_000 });
+  ok("Sign in with Techne OAuth 2.1 round-trip completed and returned to /calendar");
 
   // ── 3. Back on the calendar, the session cookie must have stuck ───────────
   step = "session";
@@ -239,40 +246,25 @@ try {
   const navHandle = (await page.getByTestId("nav-handle").first().textContent())?.trim();
   if (navHandle !== "tester.mock.test") fail(`nav account control shows ${navHandle ?? "(nothing)"}`);
   else ok("nav shows the signed-in handle");
-  ok("browser stored the relayed __Host-rs_session cookie; getSession sees the account");
+  ok("browser stored the httpOnly cohere_techne cookie; getSession sees the account");
 
-  // ── 3b. The cookie filter, both directions ───────────────────────────────
-  // The proxy shares an origin with the admin portal, whose `cohere_session`
-  // is Path=/ and therefore rides every /xrpc call. It must not cross to the
-  // AppView, and the AppView must not be able to set it coming back.
+  // ── 3b. Cookie isolation ──────────────────────────────────────────────────
+  // Session cookies belong strictly to COhere's Worker; no upstream proxy relays
+  // cookies or lets upstream plant cookies on this origin.
   step = "cookie isolation";
   await context.addCookies([
     { name: "cohere_session", value: "decoy-admin-session", url: target },
   ]);
-  // The probe runs INSIDE the page, not through context.request — only the
-  // browser sends `__Host-` cookies, and same-origin fetch exposes every
-  // response header, so the echo is readable.
-  const sawCookie = await page.evaluate(async () => {
-    const res = await fetch("/xrpc/social.scenius.getSession", { cache: "no-store" });
-    return res.headers.get("x-mock-saw-cookie") ?? "(missing)";
-  });
-  if (!sawCookie.includes("__Host-rs_session")) {
-    fail(`upstream never saw the regenOS session cookie (saw: ${sawCookie})`);
-  } else if (sawCookie.includes("cohere_session")) {
-    fail(`the site's own admin session leaked upstream (saw: ${sawCookie})`);
-  } else {
-    ok("upstream saw only regenOS's own cookies, not the site's admin session");
-  }
   const jar = await context.cookies(target);
+  const techneJar = jar.find((c) => c.name === "cohere_techne" || c.name === "__Host-cohere_techne");
+  if (!techneJar?.httpOnly) {
+    fail("Techne session cookie missing or not HttpOnly");
+  }
   const planted = jar.find((c) => c.name === "cohere_session");
   if (planted?.value !== "decoy-admin-session") {
-    fail(
-      `upstream tampered with the site's own cohere_session through the proxy (now: ${
-        planted ? planted.value : "gone"
-      })`,
-    );
+    fail(`cohere_session altered unexpectedly (now: ${planted ? planted.value : "gone"})`);
   } else {
-    ok("upstream's hostile Set-Cookie was dropped; the site's own cookie survives");
+    ok("httpOnly Techne cookie is isolated from cohere_session");
   }
   await context.clearCookies({ name: "cohere_session" });
 
@@ -372,10 +364,7 @@ try {
   // A signed-in member is not a collective builder: direct event controls
   // must not be offered. The public proposal form stays available.
   step = "ordinary member sees proposal, not direct management";
-  await context.addCookies([{
-    name: "__Host-rs_session", value: "mock-member", domain: "127.0.0.1", path: "/",
-    secure: true, httpOnly: true, sameSite: "Lax",
-  }]);
+  await signInBrowser(context, target, "mock-member");
   await page.reload({ waitUntil: "networkidle" });
   await page.getByText("Hosting something during COhere? Propose it for the calendar.", { exact: true }).waitFor();
   if (await page.getByText(/You don.t need an account/).count()) fail("signed-in member sees accountless copy");
@@ -400,10 +389,7 @@ try {
   await page.getByRole("heading").first().waitFor();
   ok("member direct write is refused (403) and the proposal page loads");
   await page.goto(new URL("/calendar", target).toString(), { waitUntil: "networkidle" });
-  await context.addCookies([{
-    name: "__Host-rs_session", value: "sess-1", domain: "127.0.0.1", path: "/",
-    secure: true, httpOnly: true, sameSite: "Lax",
-  }]);
+  await signInBrowser(context, target, "sess-1");
   await page.reload({ waitUntil: "networkidle" });
 
   // ── 4. Create an event ────────────────────────────────────────────────────
@@ -456,38 +442,27 @@ try {
   // The site remembers the choice; the steps below read English, so forget it for their page loads.
   await page.evaluate(() => localStorage.removeItem("cohere-language"));
 
-  // ── 8. Sign out ───────────────────────────────────────────────────────────
+  // ── 8. Sign out & event return path ───────────────────────────────────────
   step = "sign out";
   await page.getByRole("button", { name: "tester.mock.test", exact: true }).click();
   await page.getByRole("menuitem", { name: "Cerrar sesión" }).click();
-  await page.getByRole("button", { name: "Inicia sesión", exact: true }).waitFor({
+  await page.getByRole("button", { name: "Iniciar sesión", exact: true }).waitFor({
     timeout: 10_000,
   });
-  ok("logout cleared the session; the panel is back");
+  ok("POST /techne/signout cleared the session; Sign in is back");
 
-  step = "returning-user redirect";
-  await page.goto(new URL("/xrpc/social.scenius.verifyEmail?token=tok-return", target).href);
-  await page.waitForURL(new URL("/events", target).href);
-  await page.goto(new URL("/calendar", target).href, { waitUntil: "networkidle" });
-  await page.getByTestId("nav-handle").first().waitFor({ timeout: 10_000 });
-  ok("returning-user redirect stays local, lands on events and installs the session cookie");
-
-  step = "event return path across email-link tabs";
-  await context.request.post(new URL("/xrpc/social.scenius.logout", target).href, { data: {} });
+  step = "event return path through Techne OAuth";
   const eventReturnPath = "/events/did:plc:mockscene/ev-seed1";
   await page.goto(new URL(eventReturnPath, target).href, { waitUntil: "domcontentloaded" });
   await page.getByRole("heading", { name: "Seed Gathering", exact: true }).waitFor();
   await page.getByRole("button", { name: "Sign in", exact: true }).first().click();
-  await page.locator("#regenos-email-dialog").fill("returning@example.test");
-  await page.getByRole("button", { name: "Email me a link" }).click();
-  await page.getByText("Check your email").waitFor();
-  const linkTab = await context.newPage();
-  await linkTab.goto(new URL("/xrpc/social.scenius.verifyEmail?token=tok-return", target).href);
-  await linkTab.waitForURL(url => decodeURIComponent(url.pathname) === eventReturnPath);
-  await linkTab.getByRole("heading", { name: "Seed Gathering", exact: true }).waitFor();
-  await linkTab.getByTestId("nav-handle").first().waitFor();
-  await linkTab.close();
-  ok("an explicit event return path survives opening the email link in a new tab");
+  await page.getByRole("dialog").getByTestId("techne-signin-submit").click();
+  await page.locator('a[data-persona="tester.mock.test"]').waitFor({ timeout: 10_000 });
+  await page.locator('a[data-persona="tester.mock.test"]').click();
+  await page.waitForURL(url => decodeURIComponent(url.pathname) === eventReturnPath, { timeout: 15_000 });
+  await page.getByRole("heading", { name: "Seed Gathering", exact: true }).waitFor();
+  await page.getByTestId("nav-handle").first().waitFor();
+  ok("an explicit event return path survives the Techne OAuth round-trip");
 } catch (error) {
   console.error(error);
   console.error("Current URL:", page.url());

@@ -25,6 +25,7 @@
 // The cache-lapse step waits ~65 seconds on purpose.
 
 import { chromium } from "playwright";
+import { signInCookie } from "./lib/e2e-auth.mjs";
 
 const [target, mockUrl, legacyToken, rollbackUrl] = process.argv.slice(2);
 if (!target || !mockUrl || !legacyToken) {
@@ -43,7 +44,13 @@ function expect(condition, message) {
   }
 }
 
-const rs = (token) => `__Host-rs_session=${token}`;
+const sessionCache = new Map();
+async function techneCookie(who) {
+  if (!sessionCache.has(who)) {
+    sessionCache.set(who, (await signInCookie(target, who)).header);
+  }
+  return sessionCache.get(who);
+}
 const get = (base, path, cookie, init = {}) =>
   fetch(new URL(path, base), { redirect: "manual", ...init, headers: { ...(cookie ? { Cookie: cookie } : {}), ...(init.headers ?? {}) } });
 const post = (base, path, cookie, body, headers = { Origin: new URL(base).origin }) =>
@@ -60,7 +67,7 @@ try {
 
   step = "steward";
   {
-    const c = rs("sess-steward");
+    const c = await techneCookie("sess-steward");
     const page = await get(target, "/admin", c);
     expect(page.status === 200 && (await page.text()).includes('content="regenos"'), "steward opens the portal (regenOS mode)");
     expect((await get(target, "/api/admin/people", c)).status === 200, "steward reads people");
@@ -81,7 +88,7 @@ try {
 
   step = "cross-site writes";
   {
-    const c = rs("sess-steward");
+    const c = await techneCookie("sess-steward");
     const foreign = await post(target, "/api/admin/access/role", c, { did: "did:plc:mockmember", role: "builder" }, { Origin: "https://evil.example" });
     expect(foreign.status === 403, "a foreign Origin is refused on an admin write");
     const bare = await post(target, "/api/admin/access/role", c, { did: "did:plc:mockmember", role: "builder" }, {});
@@ -93,7 +100,7 @@ try {
 
   step = "builder";
   {
-    const c = rs("sess-builder");
+    const c = await techneCookie("sess-builder");
     expect((await get(target, "/admin", c)).status === 200, "builder opens the portal");
     expect((await get(target, "/api/admin/people", c)).status === 200, "builder reads people");
     expect((await get(target, "/api/admin/events", c)).status === 200, "builder reads events");
@@ -107,7 +114,7 @@ try {
 
   step = "member and outsider";
   for (const [token, label] of [["sess-member", "member"], ["sess-outsider", "signed-in non-member"]]) {
-    const c = rs(token);
+    const c = await techneCookie(token);
     const page = await get(target, "/admin", c);
     const html = await page.text();
     expect(page.status === 403, `${label}: /admin is refused`);
@@ -120,10 +127,10 @@ try {
     expect((await get(target, "/api/admin/access", c)).status === 403, `${label}: Access refused`);
   }
 
-  step = "expired regenOS session";
+  step = "expired or unknown Techne session";
   {
-    const c = rs("sess-expired");
-    expect((await get(target, "/admin", c)).status === 302, "an expired session is treated as signed out (redirect)");
+    const c = "cohere_techne=expired-or-unknown-session-id";
+    expect((await get(target, "/admin", c)).status === 302, "an unknown/expired session is treated as signed out (redirect)");
     expect((await get(target, "/api/admin/people", c)).status === 401, "…and the API answers 401");
   }
 
@@ -141,19 +148,20 @@ try {
 
   step = "cookie isolation";
   {
-    await get(target, "/api/admin/people", `cohere_session=${legacyToken}; ${rs("sess-steward")}; theme=dark`);
+    const stewardCookie = await techneCookie("sess-steward");
+    await get(target, "/api/admin/people", `cohere_session=${legacyToken}; ${stewardCookie}; theme=dark`);
     const { cookies } = await (await fetch(new URL("/__sawCookies", mockUrl))).json();
-    expect(cookies.length > 0, "regenOS saw the visitor's session cookie");
-    expect(cookies.every((line) => line.split(";").every((p) => p.trim().startsWith("__Host-rs_"))), "regenOS only ever saw __Host-rs_ cookies");
-    expect(!cookies.some((line) => line.includes("cohere_session") || line.includes(legacyToken)), "cohere_session never reached regenOS");
+    expect(cookies.length === 0, `zero browser cookies ever crossed to upstream (saw ${cookies.length})`);
   }
 
   if (rollbackUrl) {
     step = "rollback (ADMIN_EMAIL_LOGIN=true)";
+    const builderCookie = await techneCookie("sess-builder");
+    const memberCookie = await techneCookie("sess-member");
     expect((await get(rollbackUrl, "/api/admin/people", `cohere_session=${legacyToken}`)).status === 200, "the old email session still works behind the flag");
-    expect((await get(rollbackUrl, "/api/admin/people", rs("sess-builder"))).status === 200, "…and regenOS organizers still work beside it");
-    const both = `${rs("sess-member")}; cohere_session=${legacyToken}`;
-    expect((await get(rollbackUrl, "/api/admin/people", both)).status === 200, "a regenOS member who also holds the old session is let in (rollback)");
+    expect((await get(rollbackUrl, "/api/admin/people", builderCookie)).status === 200, "…and Techne organizers still work beside it");
+    const both = `${memberCookie}; cohere_session=${legacyToken}`;
+    expect((await get(rollbackUrl, "/api/admin/people", both)).status === 200, "a Techne member who also holds the old session is let in (rollback)");
     expect((await get(rollbackUrl, "/admin", both)).status === 200, "…and /admin opens for them");
     expect((await get(target, "/api/admin/people", both)).status === 403, "…but not once the flag is off");
   }
@@ -166,15 +174,11 @@ try {
       const page = await context.newPage();
       await page.goto(new URL("/admin", target).href, { waitUntil: "networkidle" });
       expect(new URL(page.url()).pathname === "/login" && page.url().includes("returnTo=%2Fadmin"), "signed-out /admin lands on /login with the return");
-      await page.locator("#regenos-email").fill("returning@example.test");
-      await page.getByRole("button", { name: "Email me a link" }).click();
-      await page.getByText("returning@example.test").waitFor();
-      // The emailed link, for a returning user: verifyEmail answers 302 / with the session.
-      await page.goto(new URL("/xrpc/social.scenius.verifyEmail?token=tok-return", target).href);
+      await page.getByTestId("techne-signin-submit").click();
+      await page.locator('a[data-persona="tester.mock.test"]').waitFor({ timeout: 15000 });
+      await page.locator('a[data-persona="tester.mock.test"]').click();
       await page.waitForURL((u) => u.pathname === "/admin", { timeout: 15000 });
       await page.locator("#app:not(.hidden)").waitFor({ timeout: 15000 });
-      // #app is revealed before /api/auth/me answers; whoami and the Access tab
-      // are only settled once applyMe has run, so wait for that, not for #app.
       await page.locator("#whoami:not(:empty)").waitFor({ timeout: 15000 });
       const who = await page.locator("#whoami").textContent();
       expect(/@tester\.mock\.test \(builder\)/.test(who ?? ""), `back on the portal, signed in (${who})`);
@@ -185,19 +189,21 @@ try {
     }
   }
 
-  step = "role and session cache lapse";
+  step = "role cache lapse and immediate sign-out";
   {
-    const builder = rs("sess-builder");
-    const steward = rs("sess-steward");
+    const builder = await techneCookie("sess-builder");
+    const steward = await techneCookie("sess-steward");
     expect((await get(target, "/api/admin/people", builder)).status === 200, "builder is in before the revoke");
+    expect((await get(target, "/api/admin/people", steward)).status === 200, "steward is in before sign-out");
+    // Sign-out immediately clears D1 session + KV orgsess cache.
+    const signoutRes = await post(target, "/techne/signout", steward, {}, { Origin: new URL(target).origin, Accept: "application/json" });
+    expect(signoutRes.status === 200, "POST /techne/signout succeeds");
+    expect((await get(target, "/api/admin/people", steward)).status === 401, "signed-out steward is refused immediately");
     await fetch(new URL("/__setRole?did=did:plc:mockbuilder&role=member", mockUrl));
-    await fetch(new URL("/__expire?token=sess-steward", mockUrl));
     expect((await get(target, "/api/admin/people", builder)).status === 200, "a revoked role is still honoured inside the 60s cache");
-    expect((await get(target, "/api/admin/people", steward)).status === 200, "…as is an ended session");
     console.log("      waiting 65s for the cache to lapse…");
     await new Promise((resolve) => setTimeout(resolve, 65_000));
     expect((await get(target, "/api/admin/people", builder)).status === 403, "after the TTL the revoked builder is refused");
-    expect((await get(target, "/api/admin/people", steward)).status === 401, "after the TTL the ended session is refused");
   }
 
   step = "roster (for the rollout report)";

@@ -49,8 +49,11 @@ END=$(node -e 'process.stdout.write(new Intl.DateTimeFormat("en-CA",{timeZone:"A
 
 setsid node node_modules/wrangler/bin/wrangler.js dev --port "$P_WORKER" --inspector-port "$P_INSPECT" "${PERSIST[@]}" --test-scheduled \
   --var REGENOS_LOGIN_ENABLED:true \
+  --var "PUBLIC_BASE_URL:http://127.0.0.1:$P_WORKER" \
   --var REGENOS_SERVICE_TOKEN:mock-token \
   --var "REGENOS_BASE_URL:http://127.0.0.1:$P_MOCK" \
+  --var "TECHNE_PDS_URL:http://127.0.0.1:$P_MOCK" \
+  --var "TECHNE_PLC_URL:http://127.0.0.1:$P_MOCK/plc" \
   --var REGENOS_COLLECTIVE_DID:did:plc:mockscene \
   --var "VAPID_PUBLIC_KEY:$PUBLIC_KEY" --var "VAPID_PRIVATE_KEY:$PRIVATE_KEY" --var VAPID_SUBJECT:mailto:test@example.test \
   --var COMPANION_PUSH_PAUSED:false --var NOTIFY_PAUSED:false --var ADMIN_EMAIL_LOGIN:true \

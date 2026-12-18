@@ -9,7 +9,7 @@ import { handleAdminBoard, handleCreateReport } from "./board";
 import { HARVEST_PHOTO_MAX_BYTES, handleHarvests, harvestUri, readPhoto, type HarvestEnv } from "./harvest";
 import { resetRosterCache } from "./roster";
 import type { LiveLookup } from "./rsvps";
-import { testD1, testKV } from "./test-d1";
+import { seedTechneSession, testD1, testKV } from "./test-d1";
 
 const BASE = "https://cohereboulder.org";
 const SCENE = "did:plc:mockscene";
@@ -27,7 +27,10 @@ const ended = (rkey: string, minutesAgo: number): LiveLookup => ({
   kind: "ok", event: { did: SCENE, rkey, name: `Event ${rkey} | with Someone`, startsAt: new Date(nowMs - (minutesAgo + 60) * 60_000).toISOString(), endsAt: new Date(nowMs - minutesAgo * 60_000).toISOString(), status: "scheduled", where: "Mock Hall" },
 });
 
-beforeEach(() => {
+let cookies: Record<string, string> = {};
+const cookieFor = (who: string | null) => (who && cookies[who] ? { Cookie: cookies[who] } : who ? { Cookie: `__Host-cohere_techne=invalid-${who}` } : {});
+
+beforeEach(async () => {
   resetRosterCache();
   nowMs = Date.now();
   recentEvents = [];
@@ -35,12 +38,14 @@ beforeEach(() => {
     cohere: testD1(["../schema.sql"]), COHERE_AUTH: testKV(),
     REGENOS_LOGIN_ENABLED: "true", REGENOS_BASE_URL: "https://upstream.test", REGENOS_COLLECTIVE_DID: SCENE,
   } as never;
+  cookies = {
+    me: await seedTechneSession(env.cohere, { did: ME, handle: "me.techne.town" }),
+    peer: await seedTechneSession(env.cohere, { did: PEER, handle: "peer.techne.town" }),
+    outsider: await seedTechneSession(env.cohere, { did: OUTSIDER, handle: "outsider.techne.town" }),
+  };
   lookup = async (_e, _d, rkey) => (rkey === "water" ? ended("water", 90) : rkey === "other" ? ended("other", 30) : rkey === "running" ? { kind: "ok", event: { ...(ended("running", 0) as Extract<LiveLookup, { kind: "ok" }>).event, endsAt: new Date(nowMs + 3600_000).toISOString() } } : rkey === "off" ? { kind: "ok", event: { ...(ended("off", 90) as Extract<LiveLookup, { kind: "ok" }>).event, status: "cancelled" } } : rkey === "down" ? { kind: "unavailable" } : { kind: "gone" });
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input));
-    const who = /__Host-rs_session=([^;]+)/.exec(new Headers(init?.headers).get("Cookie") ?? "")?.[1];
-    const sessions: Record<string, string> = { me: ME, peer: PEER, outsider: OUTSIDER };
-    if (url.pathname.endsWith("getSession")) return Response.json(who && sessions[who] ? { did: sessions[who] } : {});
     if (url.pathname.endsWith("getSceneMembers")) return Response.json({ members: [{ did: ME, role: "member" }, { did: PEER, role: "member" }] });
     return Response.json({});
   }));
@@ -49,7 +54,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 const call = (method: string, path: string, body?: unknown, who: string | null = "me", extra: Record<string, string> = {}) =>
   handleHarvests(
-    new Request(`${BASE}${path}`, { method, headers: { "Content-Type": "application/json", ...(who ? { Cookie: `__Host-rs_session=${who}` } : {}), ...extra }, body: body === undefined ? undefined : JSON.stringify(body) }),
+    new Request(`${BASE}${path}`, { method, headers: { "Content-Type": "application/json", ...cookieFor(who), ...extra }, body: body === undefined ? undefined : JSON.stringify(body) }),
     env, new URL(`${BASE}${path}`), { lookup: lookup as never, events: async () => recentEvents },
   ) as Promise<Response>;
 const rows = (sql: string) => env.cohere.raw.prepare(sql).all() as Record<string, unknown>[];
@@ -69,12 +74,7 @@ describe("who may use harvests", () => {
     expect(rows("SELECT * FROM harvests")).toHaveLength(0);
   });
   it("fails closed when the roster cannot be read", async () => {
-    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = new URL(String(input));
-      if (url.pathname.endsWith("getSession")) return Response.json({ did: ME });
-      void init;
-      return new Response("down", { status: 500 });
-    }));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("down", { status: 500 })));
     expect((await write()).status).toBe(503);
   });
   it("refuses a cross-site write", async () => {
@@ -235,7 +235,7 @@ describe("editing and deleting", () => {
 describe("reports and stewards (the Board's tables)", () => {
   async function reportAs(who: string, id: string, extra: Record<string, unknown> = {}) {
     return handleCreateReport(
-      new Request(`${BASE}/api/board/reports`, { method: "POST", headers: { "Content-Type": "application/json", Cookie: `__Host-rs_session=${who}` }, body: JSON.stringify({ uri: harvestUri(id), reason: "unkind", ...extra }) }),
+      new Request(`${BASE}/api/board/reports`, { method: "POST", headers: { "Content-Type": "application/json", ...cookieFor(who) }, body: JSON.stringify({ uri: harvestUri(id), reason: "unkind", ...extra }) }),
       env as never,
     );
   }

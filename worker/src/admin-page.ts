@@ -2385,8 +2385,8 @@ export const ADMIN_PAGE = `<!doctype html>
   });
   el("signout").addEventListener("click", function () {
     if (LOGIN_MODE === "regenos") {
-      // Signing out of the portal is signing out of regenOS on this site.
-      fetch("/xrpc/social.scenius.logout", { method: "POST", credentials: "same-origin" })
+      // Signing out of the portal ends the Techne session on this site.
+      fetch("/techne/signout", { method: "POST", credentials: "same-origin", headers: { Accept: "application/json" } })
         .catch(function () {})
         .then(function () { window.location.assign("/"); });
       return;

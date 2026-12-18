@@ -10,6 +10,7 @@ import { ComposeSheet, DeleteSheet, ReportSheet } from "@/components/members/Boa
 import { useCircleAccess } from "@/hooks/useCircleAccess";
 import { useLanguage } from "@/contexts/LanguageContext";
 import { BOARD_POSTS_QUERY_KEY, BOARD_TAGS, fetchPosts, groupByDay, splitFeed, tagCounts, tagLabel, type BoardPost } from "@/lib/board";
+import { isScopeUnavailable } from "@/lib/regenos";
 import { currentDenverDate } from "@/lib/companion";
 import { formatDay } from "@/lib/festival";
 
@@ -69,9 +70,10 @@ function BoardView() {
   let body;
   if (posts.isLoading) body = <p className="small" role="status" style={{ padding: "2rem 0" }}>{tr("members.loading")}</p>;
   else if (posts.isError) {
+    const scopeBlocked = isScopeUnavailable(posts.error);
     body = (
-      <div className="gate"><p className="lede">{tr("members.loadError")}</p>
-        <button type="button" className="btn btn--line btn--sm" onClick={() => posts.refetch()}>{tr("members.retry")}</button></div>
+      <div className="gate"><p className="lede">{tr(scopeBlocked ? "members.scopeUnavailable" : "members.loadError")}</p>
+        {!scopeBlocked && <button type="button" className="btn btn--line btn--sm" onClick={() => posts.refetch()}>{tr("members.retry")}</button>}</div>
     );
   } else if (roots.length === 0) {
     body = (

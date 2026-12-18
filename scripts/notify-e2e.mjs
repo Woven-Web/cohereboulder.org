@@ -30,6 +30,7 @@ import { createHmac, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync } from "node:fs";
 import { chromium } from "playwright";
+import { signInBrowser } from "./lib/e2e-auth.mjs";
 
 const [target, adminToken, pushOrigin, keysFile, shotsDir] = process.argv.slice(2);
 /** Event-reminder screenshots (390 and 1280), when set. */
@@ -101,7 +102,6 @@ async function api(path, { method = "GET", body, cookie, origin = true } = {}) {
   return { status: res.status, json: await res.json().catch(() => null) };
 }
 const adminCookie = `cohere_session=${adminToken}`;
-const sessionCookie = (name) => `__Host-rs_session=${name}`;
 const pushMessages = async () => (await (await fetch(`${pushOrigin}/messages`)).json());
 
 async function scheduleAt(instant) {
@@ -120,7 +120,7 @@ const pages = [];
 async function persona(session, { app = false, device = randomUUID(), endpoint = keys.endpoint, viewport = { width: 390, height: 844 }, look = null } = {}) {
   const context = await browser.newContext({ baseURL: target, viewport, serviceWorkers: "block" });
   await context.route("**/*", (route) => (new URL(route.request().url()).hostname === "127.0.0.1" ? route.continue() : route.abort()));
-  if (session) await context.addCookies([{ name: "__Host-rs_session", value: session, domain: "127.0.0.1", path: "/", secure: true, httpOnly: true, sameSite: "Lax" }]);
+  const signed = session ? await signInBrowser(context, target, session) : null;
   await context.addInitScript(({ device, app, endpoint, keys, look }) => {
     try {
       localStorage.setItem("cohere-companion-device", device);
@@ -141,7 +141,7 @@ async function persona(session, { app = false, device = randomUUID(), endpoint =
   const page = await context.newPage();
   page.on("pageerror", (e) => fail(`uncaught page error — ${e}`));
   pages.push(page);
-  return { context, page, device, cookie: session ? sessionCookie(session) : null };
+  return { context, page, device, cookie: signed ? signed.header : null };
 }
 
 async function register(device, endpoint = keys.endpoint) {

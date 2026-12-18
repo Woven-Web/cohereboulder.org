@@ -9,7 +9,7 @@ import { handleAdminBoard, handleCreateReport } from "./board";
 import { moderateRecords, type CircleRecord } from "./board-moderation";
 import { handleXrpcProxy } from "./regenos-auth";
 import { resetRosterCache } from "./roster";
-import { testD1, testKV } from "./test-d1";
+import { seedTechneSession, testD1, testKV } from "./test-d1";
 
 const SCENE = "did:plc:mockscene";
 const ME = "did:plc:me";
@@ -25,7 +25,7 @@ const reply = (author: string, rkey: string, root: string): CircleRecord =>
 
 function makeEnv() {
   return {
-    cohere: testD1(["../migrations/0011_members.sql"]),
+    cohere: testD1(["../migrations/0011_members.sql", "../migrations/0017_techne_oauth.sql"]),
     COHERE_AUTH: testKV(),
     REGENOS_LOGIN_ENABLED: "true",
     REGENOS_BASE_URL: "https://upstream.test",
@@ -35,15 +35,21 @@ function makeEnv() {
 type Env = ReturnType<typeof makeEnv>;
 const rows = (env: Env, sql: string) => env.cohere.raw.prepare(sql).all() as Record<string, unknown>[];
 
-/** A regenOS stand-in: whoever the cookie names, and a public roster. */
-function stubUpstream(sessions: Record<string, string> = { me: ME, peer: PEER, steward: STEWARD, outsider: OUTSIDER }, rosterDown = false) {
-  const spy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+let cookies: Record<string, string> = {};
+async function seedUsers(env: Env) {
+  cookies = {
+    me: await seedTechneSession(env.cohere, { did: ME, handle: "me.techne.town" }),
+    peer: await seedTechneSession(env.cohere, { did: PEER, handle: "peer.techne.town" }),
+    steward: await seedTechneSession(env.cohere, { did: STEWARD, handle: "steward.techne.town" }),
+    outsider: await seedTechneSession(env.cohere, { did: OUTSIDER, handle: "outsider.techne.town" }),
+  };
+}
+const sessionCookie = (who: string) => (cookies[who] ? `${cookies[who]}; cohere_session=secret` : "cohere_session=secret");
+
+/** A Techne/regenOS stand-in: public roster + DPoP-authenticated PDS circle endpoints. */
+function stubUpstream(rosterDown = false) {
+  const spy = vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input));
-    if (url.pathname.endsWith("getSession")) {
-      const cookie = new Headers(init?.headers).get("Cookie") ?? "";
-      const who = /__Host-rs_session=([^;]+)/.exec(cookie)?.[1];
-      return Response.json(who && sessions[who] ? { did: sessions[who] } : {});
-    }
     if (url.pathname.endsWith("getSceneMembers")) {
       if (rosterDown) return new Response("down", { status: 500 });
       return Response.json({ members: [
@@ -59,14 +65,14 @@ afterEach(() => vi.unstubAllGlobals());
 
 const reportRequest = (body: unknown, who = "me") => new Request("https://cohere.test/api/board/reports", {
   method: "POST",
-  headers: { "Content-Type": "application/json", Cookie: `__Host-rs_session=${who}; cohere_session=secret` },
+  headers: { "Content-Type": "application/json", Cookie: sessionCookie(who) },
   body: JSON.stringify(body),
 });
 const POST_URI = `at://${PEER}/coop.lexicon.post/3kabc`;
 
 describe("POST /api/board/reports", () => {
   let env: Env;
-  beforeEach(() => { env = makeEnv(); stubUpstream(); });
+  beforeEach(async () => { env = makeEnv(); await seedUsers(env); stubUpstream(); });
 
   it("files a report under the DID from the verified session, ignoring any claimed reporter", async () => {
     const res = await handleCreateReport(reportRequest({ uri: POST_URI, reason: "spam", note: "  selling things ", reporter: PEER, reporterDid: PEER, excerpt: "buy now" }), env);
@@ -83,7 +89,7 @@ describe("POST /api/board/reports", () => {
     expect((await handleCreateReport(reportRequest({ uri: POST_URI, reason: "spam" }, "outsider"), env)).status).toBe(403);
   });
   it("fails closed when the roster cannot be read", async () => {
-    stubUpstream(undefined, true);
+    stubUpstream(true);
     expect((await handleCreateReport(reportRequest({ uri: POST_URI, reason: "spam" }), env)).status).toBe(503);
   });
   it.each([
@@ -204,17 +210,17 @@ describe("the /xrpc proxy and the board", () => {
   const upstreamBody = (records: CircleRecord[]) => ({ records });
   function proxy(nsid: string, search: string, who = "me", init: RequestInit = {}) {
     const url = new URL(`https://cohere.test/xrpc/social.scenius.${nsid}${search}`);
-    return handleXrpcProxy(new Request(url, { ...init, headers: { Cookie: `__Host-rs_session=${who}; cohere_session=secret`, ...(init.headers as object) } }), env, url);
+    return handleXrpcProxy(new Request(url, { ...init, headers: { Cookie: sessionCookie(who), ...(init.headers as object) } }), env, url);
   }
-  beforeEach(() => { env = makeEnv(); resetRosterCache(); });
+  beforeEach(async () => { env = makeEnv(); await seedUsers(env); resetRosterCache(); });
 
   function stubWith(records: CircleRecord[]) {
     const spy = stubUpstream();
     const inner = spy.getMockImplementation()!;
-    spy.mockImplementation(async (input, init) => {
+    spy.mockImplementation(async (input) => {
       const url = new URL(String(input));
       if (/listCirclePosts|getCircleThread/.test(url.pathname)) return Response.json(upstreamBody(records));
-      return inner(input, init);
+      return inner(input);
     });
     return spy;
   }
@@ -275,6 +281,7 @@ describe("/api/admin/board", () => {
   }>;
   beforeEach(async () => {
     env = makeEnv();
+    await seedUsers(env);
     stubUpstream();
     await handleCreateReport(reportRequest({ uri: POST_URI, reason: "unkind", note: "mean", excerpt: "the text" }), env);
     await handleCreateReport(reportRequest({ uri: POST_URI, reason: "spam" }, "steward"), env);

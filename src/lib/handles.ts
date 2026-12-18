@@ -1,5 +1,5 @@
 /** Domains managed by COhere's account host; add future hosted domains here. */
-export const HOSTED_HANDLE_SUFFIXES = [".scenius.social"] as const;
+export const HOSTED_HANDLE_SUFFIXES = [".techne.town", ".scenius.social"] as const;
 
 /** Presentation only: keep the original handle for identity and API requests.
  * Preserve an optional leading @ for both hosted and external accounts.

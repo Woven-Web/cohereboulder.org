@@ -1,11 +1,12 @@
 // Registration and sign-in, woven together (T-138), in a real browser against
-// wrangler dev + scripts/regenos-mock.mjs. Never scenius.social, never a real
-// inbox: beginSignup goes to the mock, and the form row has no confirmation mail.
+// wrangler dev + scripts/regenos-mock.mjs. Never scenius.social or pds.techne.town,
+// never a real inbox: Sign in with Techne runs against the mock's OAuth PDS, and the
+// form row has no confirmation mail.
 //
 //   1. signed out, new email      → stored; "Create your account to RSVP" opens the
-//                                   sign-in dialog with that email (beginSignup only on click)
+//                                   Sign in with Techne dialog (no OAuth start until a click)
 //   2. signed out, existing email → nothing stored, D1 rows byte-for-byte unchanged,
-//                                   the page offers sign-in with the email filled in
+//                                   the page offers Sign in with Techne, back to /register?edit=1
 //   3. signed in (verified email) → the form loads their saved answers, email locked;
 //                                   an edit saves; AUTO_MEMBER_ON_SIGNIN adds them as member
 //   4. signed in, body email      → ignored; the session's email is the one written
@@ -17,6 +18,7 @@
 // Usage: E2E_PERSIST_DIR=<dir> node scripts/register-signin-e2e.mjs <worker-url> <mock-url>
 
 import { checkInstallInvite } from "./install-invite-check.mjs";
+import { signInBrowser } from "./lib/e2e-auth.mjs";
 import { chromium } from "playwright";
 import { execFileSync } from "node:child_process";
 
@@ -57,14 +59,14 @@ const browser = await chromium.launch();
 async function persona(cookieValue) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: "block" });
   if (cookieValue) {
-    await context.addCookies([{ name: "__Host-rs_session", value: cookieValue, domain: "127.0.0.1", path: "/", secure: true, httpOnly: true, sameSite: "Lax" }]);
+    await signInBrowser(context, target, cookieValue);
   }
   const page = await context.newPage();
-  const signups = [];
+  const signins = [];
   page.on("request", (req) => {
-    if (req.url().includes("/xrpc/social.scenius.beginSignup")) signups.push(req.postData());
+    if (req.url().includes("/techne/signin")) signins.push(req.url());
   });
-  return { context, page, signups };
+  return { context, page, signins };
 }
 
 async function openForm(page) {
@@ -76,7 +78,7 @@ try {
   // ── 1. signed out, a new email ──────────────────────────────────────────────
   step = "new registration";
   {
-    const { context, page, signups } = await persona(null);
+    const { context, page, signins } = await persona(null);
     await openForm(page);
     await page.getByTestId("signin-prompt").waitFor();
     await page.locator("#field-full_name").fill("Nia New");
@@ -87,17 +89,14 @@ try {
     expect((await invite.textContent())?.trim() === "Create your account to RSVP to events", "invite label");
     const [row] = rowsFor("nia@cohere.test");
     expect(row?.name === "Nia New" && row?.s_id, "new registration stored");
-    expect(signups.length === 0, "beginSignup must not run before the click");
+    expect(signins.length === 0, "/techne/signin must not run before the click");
     await invite.click();
-    const dialogEmail = page.getByRole("dialog").locator("#regenos-email-dialog");
-    await dialogEmail.waitFor();
-    expect((await dialogEmail.inputValue()) === "nia@cohere.test", "dialog email prefilled");
-    expect(signups.length === 0, "opening the dialog sends nothing");
-    await page.getByRole("dialog").getByRole("button", { name: "Email me a link" }).click();
-    await page.getByRole("dialog").getByText("Check your email").waitFor();
-    await page.waitForTimeout(500);
-    expect(signups.length === 1 && JSON.parse(signups[0]).email === "nia@cohere.test", "beginSignup on the user's click, with that email");
-    ok("new email: stored, invite shown, dialog prefilled, beginSignup only on click");
+    const dialog = page.getByRole("dialog");
+    await dialog.getByTestId("techne-signin-submit").waitFor();
+    expect((await dialog.locator("input[type=email]").count()) === 0, "no email magic-link input in Techne dialog");
+    expect((await dialog.locator('input[name="returnTo"]').inputValue()) === "/events", "dialog returnTo is /events");
+    expect(signins.length === 0, "opening the dialog starts nothing");
+    ok("new email: stored, invite shown, opens Sign in with Techne dialog without email form");
     await context.close();
   }
 
@@ -106,7 +105,7 @@ try {
   {
     const before = rowsFor("ana@cohere.test");
     expect(before.length === 1 && before[0].s_id, "seeded ana registration");
-    const { context, page, signups } = await persona(null);
+    const { context, page, signins } = await persona(null);
     await openForm(page);
     await page.locator("#field-full_name").fill("Mallory");
     await page.locator("#field-email").fill("ana@cohere.test");
@@ -122,13 +121,13 @@ try {
     const after = rowsFor("ana@cohere.test");
     expect(JSON.stringify(after) === JSON.stringify(before), `D1 row changed: ${JSON.stringify(before)} → ${JSON.stringify(after)}`);
     await card.getByRole("button", { name: "Sign in" }).click();
-    const dialogEmail = page.getByRole("dialog").locator("#regenos-email-dialog");
-    await dialogEmail.waitFor();
-    expect((await dialogEmail.inputValue()) === "ana@cohere.test", "sign-in dialog prefilled with the email");
-    expect(signups.length === 0, "no sign-in mail is started by this path");
+    const dialog = page.getByRole("dialog");
+    await dialog.getByTestId("techne-signin-submit").waitFor();
+    expect((await dialog.locator('input[name="returnTo"]').inputValue()) === "/register?edit=1", "dialog returnTo is /register?edit=1");
+    expect(signins.length === 0, "no OAuth start before user clicks");
     const returnTo = await page.evaluate(() => localStorage.getItem("cohere:returnTo"));
     expect(returnTo === "/register?edit=1", `returnTo ${returnTo}`);
-    ok("existing email signed out: nothing stored, sign-in offered with the email filled in");
+    ok("existing email signed out: nothing stored, Sign in with Techne offered with returnTo=/register?edit=1");
     await context.close();
   }
 
@@ -203,7 +202,7 @@ try {
     await page.goto(`${target}/`, { waitUntil: "networkidle" });
     await page.getByTestId("signin-prompt").getByText("Already registered?").waitFor();
     await page.getByTestId("signin-prompt").getByRole("button", { name: "Sign in" }).click();
-    await page.getByRole("dialog").locator("#regenos-email-dialog").waitFor();
+    await page.getByRole("dialog").getByTestId("techne-signin-submit").waitFor();
     await page.keyboard.press("Escape");
     await page.goto(`${target}/events/did:plc:mockscene/ev-seed1`, { waitUntil: "networkidle" });
     const panel = page.getByTestId("event-rsvp");
@@ -212,8 +211,8 @@ try {
     const buttons = await panel.getByRole("button").allTextContents();
     expect(buttons[0]?.trim() === "Sign in to RSVP" && buttons.some((b) => b.trim() === "RSVP"), `RSVP order: ${JSON.stringify(buttons)}`);
     await signIn.click();
-    await page.getByRole("dialog").locator("#regenos-email-dialog").waitFor();
-    ok("Home and the event RSVP offer sign-in first; the email RSVP stays");
+    await page.getByRole("dialog").getByTestId("techne-signin-submit").waitFor();
+    ok("Home and the event RSVP offer Sign in with Techne first; the email RSVP stays");
     await context.close();
   }
 

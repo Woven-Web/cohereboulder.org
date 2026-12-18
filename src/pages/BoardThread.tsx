@@ -10,6 +10,7 @@ import { DeleteSheet, ReportSheet } from "@/components/members/BoardSheets";
 import { useCircleAccess } from "@/hooks/useCircleAccess";
 import { useLanguage } from "@/contexts/LanguageContext";
 import { BOARD_POSTS_QUERY_KEY, createPost, fetchThread, threadReplies, type BoardPost } from "@/lib/board";
+import { isScopeUnavailable } from "@/lib/regenos";
 
 export default function BoardThread() {
   return (
@@ -59,7 +60,8 @@ function ThreadView() {
   if (!member) body = <MembersGate status={access.status as Exclude<typeof access.status, "member">} onRetry={access.retry} />;
   else if (thread.isLoading) body = <p className="small" role="status" style={{ padding: "2rem 0" }}>{tr("members.loading")}</p>;
   else if (thread.isError) {
-    body = <div className="gate"><p className="lede">{tr("members.loadError")}</p><button type="button" className="btn btn--line btn--sm" onClick={() => thread.refetch()}>{tr("members.retry")}</button></div>;
+    const scopeBlocked = isScopeUnavailable(thread.error);
+    body = <div className="gate"><p className="lede">{tr(scopeBlocked ? "members.scopeUnavailable" : "members.loadError")}</p>{!scopeBlocked && <button type="button" className="btn btn--line btn--sm" onClick={() => thread.refetch()}>{tr("members.retry")}</button>}</div>;
   } else if (!root) {
     body = (
       <div className="empty" style={{ marginTop: "1rem" }} data-testid="thread-gone"><span className="empty__mark" aria-hidden="true" />

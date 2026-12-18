@@ -3,9 +3,8 @@
 
 export const OPEN_SIGNIN_EVENT = "cohere:open-signin";
 
-/** What the dialog starts with: an email to fill in, and where to land after. */
+/** Where to land after returning from Techne OAuth. */
 export interface SignInPrefill {
-  email?: string;
   returnTo?: string;
 }
 
@@ -13,9 +12,9 @@ export function openSignInDialog() {
   openSignInWith({});
 }
 
-/** The same dialog, with the email already filled in (e.g. just registered with it). */
-export function openSignInWith({ email, returnTo }: SignInPrefill) {
+/** Open the sign-in dialog targeting a specific post-sign-in path. */
+export function openSignInWith({ returnTo }: SignInPrefill) {
   const path = returnTo ?? window.location.pathname + window.location.search + window.location.hash;
   localStorage.setItem("cohere:returnTo", path);
-  window.dispatchEvent(new CustomEvent<SignInPrefill>(OPEN_SIGNIN_EVENT, { detail: { email, returnTo: path } }));
+  window.dispatchEvent(new CustomEvent<SignInPrefill>(OPEN_SIGNIN_EVENT, { detail: { returnTo: path } }));
 }

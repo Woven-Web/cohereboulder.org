@@ -18,6 +18,7 @@
 //   node scripts/rsvp-visibility-e2e.mjs http://127.0.0.1:8787
 
 import { chromium } from "playwright";
+import { signInBrowser } from "./lib/e2e-auth.mjs";
 
 const target = process.argv[2];
 if (!target) {
@@ -38,9 +39,7 @@ const browser = await chromium.launch();
 const pages = [];
 async function persona(cookieValue, viewport = { width: 1280, height: 900 }) {
   const context = await browser.newContext({ baseURL: target, viewport });
-  if (cookieValue) {
-    await context.addCookies([{ name: "__Host-rs_session", value: cookieValue, domain: "127.0.0.1", path: "/", secure: true, httpOnly: true, sameSite: "Lax" }]);
-  }
+  if (cookieValue) await signInBrowser(context, target, cookieValue);
   const page = await context.newPage();
   page.on("pageerror", (e) => fail(`uncaught page error — ${e}`));
   pages.push(page);

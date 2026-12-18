@@ -1,114 +1,130 @@
-// GET /calendar.ics: the community calendar as a subscribable feed, on our own domain.
+// GET /calendar.ics: the community calendar as a subscribable RFC 5545 feed,
+// generated directly by this Worker from COhere's events loader (worker/src/events.ts).
 //
-// regenOS (scenius.social) already publishes the scene's feed, but at a URL with
-// raw colons in the DID, which Google's one-tap subscribe link cannot carry. So
-// the Worker reads it anonymously, drops the "TEST" events organizers make while
-// trying the event form, and serves it here with a 15-minute edge cache.
-// Calendar apps poll on their own schedule (Google every several hours), so a
-// fresher copy would buy nothing.
+// Replaces the retired upstream proxy to scenius.social/scenes/<did>/calendar.ics.
+// Upcoming events plus the collective's ended ones (so subscribers keep past events),
+// drops "TEST", cancelled and postponed events, and serves with a 15-minute edge cache + ETag.
 
-import { calendarIcsUrl, type EventsEnv } from "./events";
+import { icsEscape, icsJoin, icsTime } from "../../src/lib/icsCore";
+import { isTestRecord, loadFeedEvents, type CommunityEvent, type EventLocation, type EventsEnv } from "./events";
+
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 export const CALENDAR_FEED_PATH = "/calendar.ics";
 const CACHE_SECONDS = 900;
-const UPSTREAM_TIMEOUT_MS = 8_000;
+const DEFAULT_DURATION_MS = 60 * 60 * 1000;
 
 const edgeCache = (caches as unknown as { default: Cache }).default;
 
-export const feedHeaders = (): Record<string, string> => ({
+export const feedHeaders = (etag?: string): Record<string, string> => ({
   "Content-Type": "text/calendar; charset=utf-8",
   "Content-Disposition": 'inline; filename="cohere-boulder.ics"',
   "Cache-Control": `public, max-age=${CACHE_SECONDS}`,
   "X-Content-Type-Options": "nosniff",
+  ...(etag ? { ETag: etag } : {}),
 });
 
-/** One property's value, with RFC 5545 folded lines already joined. */
-function propertyValue(lines: string[], name: string): string | null {
-  for (const line of lines) {
-    const colon = line.indexOf(":");
-    if (colon < 0) continue;
-    const key = line.slice(0, colon).split(";")[0].toUpperCase();
-    if (key === name) return line.slice(colon + 1);
-  }
-  return null;
+function formatLocation(loc: EventLocation | null): string {
+  if (!loc) return "";
+  const cityState = [loc.locality?.trim(), loc.region?.trim()].filter(Boolean).join(", ");
+  const cityZip = [cityState, loc.postalCode?.trim()].filter(Boolean).join(" ");
+  return [loc.name?.trim(), loc.street?.trim(), cityZip].filter(Boolean).join(", ");
 }
-
-/** RFC 5545 folding: lines over 75 octets continue on the next line after a space, never mid-character. */
-function fold(line: string): string {
-  const bytes = new TextEncoder();
-  if (bytes.encode(line).length <= 75) return line;
-  const parts: string[] = [];
-  let part = "";
-  let size = 0;
-  for (const char of line) {
-    const n = bytes.encode(char).length;
-    if (size + n > (parts.length ? 74 : 75)) {
-      parts.push(part);
-      part = "";
-      size = 0;
-    }
-    part += char;
-    size += n;
-  }
-  parts.push(part);
-  return parts.join("\r\n ");
-}
-
-const REFRESH_HINTS = ["X-PUBLISHED-TTL:PT1H", "REFRESH-INTERVAL;VALUE=DURATION:PT1H"];
 
 /**
- * The feed minus events titled exactly "TEST", plus a refresh hint for the apps
- * that honour one. Anything that is not a calendar comes back as null.
+ * Build a valid RFC 5545 calendar document from COhere events.
+ * Excludes undated events and events titled TEST; folds lines to <=75 octets with CRLF.
  */
-export function cleanFeed(ics: string): string | null {
-  // Unfold first (a CRLF or LF followed by a space or tab continues the line), so a long
-  // SUMMARY split across lines is still read whole. Output is re-folded and CRLF-joined.
-  const lines = ics.replace(/^\uFEFF/, "").replace(/\r?\n[ \t]/g, "").split(/\r?\n/).map((line) => line.trimEnd());
-  if (lines[0]?.trim() !== "BEGIN:VCALENDAR") return null;
-  const hinted = lines.some((l) => l.startsWith("X-PUBLISHED-TTL"));
-  const out: string[] = [];
-  let event: string[] | null = null;
-  for (const line of lines) {
-    if (line === "BEGIN:VEVENT") {
-      event = [line];
-      continue;
-    }
-    if (event) {
-      event.push(line);
-      if (line === "END:VEVENT") {
-        if (propertyValue(event, "SUMMARY")?.trim() !== "TEST") out.push(...event);
-        event = null;
-      }
-      continue;
-    }
-    if (line === "") continue;
-    out.push(line);
-    if (out.length === 1 && !hinted) out.push(...REFRESH_HINTS);
+export function buildCalendarFeed(events: CommunityEvent[], baseUrl: string): string {
+  const origin = baseUrl.replace(/\/+$/, "");
+  const lines: string[] = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//cohereboulder.org//calendar//EN",
+    "CALSCALE:GREGORIAN",
+    "X-WR-CALNAME:COhere Boulder",
+    "X-WR-TIMEZONE:America/Denver",
+    "X-PUBLISHED-TTL:PT1H",
+    "REFRESH-INTERVAL;VALUE=DURATION:PT1H",
+  ];
+
+  for (const event of events) {
+    if (!event.startsAt || isTestRecord(event.name)) continue;
+    const startMs = Date.parse(event.startsAt);
+    if (Number.isNaN(startMs)) continue;
+    const parsedEnd = event.endsAt ? Date.parse(event.endsAt) : NaN;
+    const endMs = !Number.isNaN(parsedEnd) && parsedEnd >= startMs ? parsedEnd : startMs + DEFAULT_DURATION_MS;
+    const dtStart = icsTime(new Date(startMs).toISOString());
+    const dtEnd = icsTime(new Date(endMs).toISOString());
+    const location = formatLocation(event.location);
+    const eventUrl = `${origin}/events/${encodeURIComponent(event.did)}/${encodeURIComponent(event.rkey)}`;
+
+    lines.push(
+      "BEGIN:VEVENT",
+      `UID:${event.did}/${event.rkey}@cohereboulder.org`,
+      `DTSTAMP:${dtStart}`,
+      `DTSTART:${dtStart}`,
+      `DTEND:${dtEnd}`,
+      `SUMMARY:${icsEscape(event.name)}`,
+    );
+    if (event.description?.trim()) lines.push(`DESCRIPTION:${icsEscape(event.description.trim())}`);
+    if (location) lines.push(`LOCATION:${icsEscape(location)}`);
+    lines.push(`URL:${eventUrl}`);
+    lines.push("END:VEVENT");
   }
-  if (out.at(-1) !== "END:VCALENDAR") return null;
-  return `${out.map(fold).join("\r\n")}\r\n`;
+
+  lines.push("END:VCALENDAR");
+  return icsJoin(lines);
+}
+
+function etagMatches(header: string | null, etag: string | null): boolean {
+  if (!header || !etag) return false;
+  return header
+    .split(",")
+    .map((part) => part.trim().replace(/^W\//, ""))
+    .some((candidate) => candidate === "*" || candidate === etag.replace(/^W\//, ""));
+}
+
+function respondFor(request: Request, response: Response): Response {
+  const etag = response.headers.get("ETag");
+  if (etagMatches(request.headers.get("If-None-Match"), etag)) {
+    const headers = new Headers();
+    for (const name of ["ETag", "Cache-Control", "Content-Type", "Content-Disposition", "X-Content-Type-Options"]) {
+      const value = response.headers.get(name);
+      if (value) headers.set(name, value);
+    }
+    return new Response(null, { status: 304, headers });
+  }
+  if (request.method === "HEAD") {
+    return new Response(null, { status: response.status, headers: response.headers });
+  }
+  return response;
 }
 
 export async function handleCalendarFeed(request: Request, env: EventsEnv): Promise<Response> {
-  const source = calendarIcsUrl(env);
-  if (!source) return new Response("No calendar is configured.", { status: 404, headers: { "Cache-Control": "no-store" } });
-  const head = request.method === "HEAD";
   const cacheKey = new Request(new URL(CALENDAR_FEED_PATH, request.url).toString());
   const cached = await edgeCache.match(cacheKey);
-  if (cached) return head ? new Response(null, { headers: cached.headers }) : cached;
+  if (cached) return respondFor(request, cached);
 
-  let body: string | null = null;
-  try {
-    const res = await fetch(source, { headers: { accept: "text/calendar" }, signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
-    if (res.ok) body = cleanFeed(await res.text());
-    else console.warn(`calendar feed upstream returned ${res.status}`);
-  } catch (err) {
-    console.warn("calendar feed upstream failed:", err instanceof Error ? err.message : err);
+  const loaded = await loadFeedEvents(env);
+  if (loaded.status === "unconfigured") {
+    return new Response("No calendar is configured.", { status: 404, headers: { "Cache-Control": "no-store" } });
   }
   // A calendar app that gets an error keeps the copy it has, which beats an empty calendar.
-  if (body === null) return new Response("The calendar is unavailable right now.", { status: 502, headers: { "Cache-Control": "no-store", "Retry-After": "300" } });
+  if (loaded.status === "unavailable") {
+    return new Response("The calendar is unavailable right now.", {
+      status: 502,
+      headers: { "Cache-Control": "no-store", "Retry-After": "300" },
+    });
+  }
 
-  const response = new Response(body, { headers: feedHeaders() });
+  const baseUrl = env.PUBLIC_BASE_URL?.trim() || new URL(request.url).origin;
+  const body = buildCalendarFeed(loaded.events, baseUrl);
+  const etag = `"${(await sha256Hex(body)).slice(0, 24)}"`;
+  const response = new Response(body, { headers: feedHeaders(etag) });
   await edgeCache.put(cacheKey, response.clone()).catch(() => {});
-  return head ? new Response(null, { headers: response.headers }) : response;
+  return respondFor(request, response);
 }

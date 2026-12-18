@@ -1,86 +1,69 @@
-// One-origin XRPC proxy — cohereboulder.org's door onto the regenOS AppView.
+// One-origin XRPC surface backed by Sign in with Techne (worker/src/techne-oauth.ts).
 //
-// Ported from regenhub-boulder's app/xrpc/[...nsid]/route.ts (itself ported
-// from regenOS's own frontends), re-idiomised for a Cloudflare Worker.
-//
-// WHY IT MUST EXIST: the AppView's session cookie is `__Host-rs_session` (and
-// the signup wizard's `__Host-rs_pending`), and the `__Host-` prefix FORBIDS a
-// `Domain` attribute — the cookie can only ever land on the origin that
-// emitted the response. So the browser has to talk to regenOS through
-// cohereboulder.org's own origin, or this site never sees a regenOS session.
+// Legacy Scenius email magic-link methods (beginSignup, verifySignup, setSignupProfile,
+// createCustodialAccount, verifyEmail) are retired upstream (404) and removed here.
+// No browser cookies are ever forwarded to upstream hosts.
 //
 // GATED ON REGENOS_LOGIN_ENABLED: unless the var is exactly "true", every
-// /xrpc route 404s — enabling the calendar's read path must never silently
-// open an auth surface (regenhub's rationale, kept verbatim).
+// /xrpc route 404s.
 //
-// NOT A GENERAL-PURPOSE OPEN PROXY: only the NSIDs the login flow and the
-// on-site event manager need are forwarded; everything else 404s. The
-// upstream frontends forward the whole namespace because they ARE the regenOS
-// frontend; we are a third origin borrowing two flows, so the smallest hole
-// is the right hole.
-//
-// The relay contract (each piece is load-bearing — see the research notes):
-//   * Origin and Sec-Fetch-Site are forwarded VERBATIM — the AppView's CSRF
-//     guard reads them, and its magic links are built against the calling
-//     app's Origin (ALLOWED_APP_ORIGINS upstream).
-//   * Cookies cross in BOTH directions, but only regenOS's own `__Host-rs_`
-//     ones. This origin also carries the admin portal's `cohere_session`
-//     (Path=/, so the browser attaches it here too); forwarding that to a
-//     third party would hand an organizer's live session to a system this
-//     repo does not control, and accepting arbitrary Set-Cookie back would
-//     let upstream overwrite it. The filter is the whole point of the
-//     allowlist — the `__Host-rs_` pair is all the AppView ever needs.
-//   * Each surviving Set-Cookie is re-emitted from getSetCookie() — a flat
-//     header copy would coalesce multiple cookies into one broken value.
-//   * redirect: "manual", and same-origin 3xx passes through — a returning
-//     user's verifyEmail link answers `302 Location: /` WITH the session
-//     cookie, and both must reach the browser or sign-in silently fails.
-//   * Never cached, in either direction.
+// How each remaining NSID is served:
+//   * social.scenius.getSession        — answered locally from the verified Techne web session
+//   * social.scenius.logout            — CSRF-checked sign-out of the Techne web + OAuth session
+//   * social.scenius.getSceneMembers   — anonymous public read from REGENOS_BASE_URL
+//   * social.scenius.getEventAttendance— anonymous read + mySeat from user's PDS RSVP records
+//   * social.scenius.rsvp              — direct ATProto putRecord (community.lexicon.calendar.rsvp)
+//                                        on the user's PDS + pub.techne.draft.sync.indexRecord hint
+//   * social.scenius.createEvent / updateEvent / deleteEvent
+//                                      — Builder+ roster check, forwarded via user's PDS OAuth
+//                                        session with atproto-proxy (service-token fallback for
+//                                        verified collective Builders+ if OAuth scope is refused)
+//   * 7 circle methods                 — pinned to REGENOS_COLLECTIVE_DID, member-gated, forwarded
+//                                        via user's PDS OAuth session with atproto-proxy; reads
+//                                        pass through COhere's Board moderation filter.
 
 import { EVENT_LISTING_PATHS } from "./events";
 import { attendanceCache, attendanceKey } from "./attendance-cache";
 import { moderateRecords, type CircleRecord, type ModerationEnv } from "./board-moderation";
 import { refuseCrossSiteWrite } from "./csrf";
-import { isRosterMember } from "./roster";
+import { isRosterMember, readRoster } from "./roster";
+import {
+  hasTechneSessionCookie,
+  isTechneEnabled,
+  pdsSessionFetch,
+  platformProxyHeader,
+  publicOrigin,
+  readTechneSession,
+  readTechneSessionEmail,
+  signOutTechneSession,
+  SCOPE_REFUSAL_CODES,
+  type PdsSessionFetchFailureReason,
+  type TechneOAuthEnv,
+} from "./techne-oauth";
 
-export interface RegenosAuthEnv {
+export interface RegenosAuthEnv extends TechneOAuthEnv {
   /** Base URL of regenOS's public /xrpc surface, no trailing slash (shared with events.ts). */
   REGENOS_BASE_URL?: string;
   /** Master switch. Anything but the exact string "true" keeps every /xrpc route a 404. */
   REGENOS_LOGIN_ENABLED?: string;
   /** The COhere collective. Circle (members area) calls are pinned to it. */
   REGENOS_COLLECTIVE_DID?: string;
-  /** Board moderation state. Optional so the bare proxy still works without it. */
+  /** Collective PDS URL (used as fallback when resolving event CID for RSVPs). */
+  REGENOS_PDS_URL?: string;
+  REGENOS_PDS_DID?: string;
+  /** Optional service token for collective event writes by verified Builders+. */
+  REGENOS_SERVICE_TOKEN?: string;
+  /** Board moderation & OAuth session storage. */
   cohere?: D1Database;
 }
 
-/** A slow AppView must never hold a sign-in click hostage for long. */
 const UPSTREAM_TIMEOUT_MS = 8_000;
+const EVENT_COLLECTION = "community.lexicon.calendar.event";
+const RSVP_COLLECTION = "community.lexicon.calendar.rsvp";
 
-/**
- * The login flow and event writes — nothing else.
- *  - beginSignup / verifySignup / setSignupProfile / createCustodialAccount —
- *    the custodial signup wizard (src/pages/Login.tsx walks it)
- *  - verifyEmail — a RETURNING user's magic-link redemption; upstream answers
- *    `302 /` with the session cookie, which is why 3xx must pass through
- *  - getSession / logout — whoami + sign-out
- *  - createEvent / updateEvent / deleteEvent — the only event writes; each is
- *    re-gated server-side by the AppView (Builder+ of the event's authority
- *    for the event writes), so the proxy widens
- *    reach, never authority.
- *  - rsvp — a signed-in visitor's own RSVP (intent going / notgoing). The
- *    AppView requires a signed-in user and writes the claim into THAT user's
- *    repo; it derives the seat itself and ignores client-sent attendance.
- *  - getEventAttendance — read back the caller's own `mySeat` for the
- *    "You're going" state. Public events answer anonymously too; the roster
- *    beyond confirmed guests stays host-only upstream.
- */
+const BUILDER_ROLES = new Set(["builder", "facilitator", "steward"]);
+
 const ALLOWED_NSIDS = new Set([
-  "social.scenius.beginSignup",
-  "social.scenius.verifySignup",
-  "social.scenius.setSignupProfile",
-  "social.scenius.createCustodialAccount",
-  "social.scenius.verifyEmail",
   "social.scenius.getSession",
   "social.scenius.logout",
   "social.scenius.createEvent",
@@ -89,8 +72,6 @@ const ALLOWED_NSIDS = new Set([
   "social.scenius.rsvp",
   "social.scenius.getEventAttendance",
   "social.scenius.getSceneMembers",
-  // The members area (regenOS circle content). Pinned to our collective below;
-  // reads are filtered through board-moderation.ts on the way out.
   "social.scenius.createCirclePost",
   "social.scenius.deleteCirclePost",
   "social.scenius.listCirclePosts",
@@ -100,7 +81,6 @@ const ALLOWED_NSIDS = new Set([
   "social.scenius.listCircleProfiles",
 ]);
 
-/** Circle methods carry a `collective`; the proxy only lends us ours. */
 const CIRCLE_NSIDS = new Set([
   "social.scenius.createCirclePost",
   "social.scenius.deleteCirclePost",
@@ -111,44 +91,14 @@ const CIRCLE_NSIDS = new Set([
   "social.scenius.listCircleProfiles",
 ]);
 
-/** Responses whose `records` pass through the Board's moderation filter. */
 const MODERATED_NSIDS = new Set(["social.scenius.listCirclePosts", "social.scenius.getCircleThread"]);
 
-/** A successful one of these stales the edge-cached /api/events listing. */
 const EVENT_WRITE_NSIDS = new Set([
   "social.scenius.createEvent",
   "social.scenius.updateEvent",
   "social.scenius.deleteEvent",
 ]);
 
-// Request headers we must NOT blindly forward (hop-by-hop / host-rewriting /
-// Cloudflare's own annotations). Origin and Sec-Fetch-* deliberately survive
-// this filter — forwarding them verbatim is the whole point. Cookie is
-// rebuilt rather than copied (see relayableCookies).
-const STRIP_REQUEST = new Set([
-  "host",
-  "connection",
-  "content-length",
-  "accept-encoding",
-  "cookie",
-  "cf-connecting-ip",
-  "cf-ipcountry",
-  "cf-ray",
-  "cf-visitor",
-  "cf-worker",
-  "cf-pseudo-ipv4",
-  "x-forwarded-proto",
-  // Every way Cloudflare spells "the visitor's IP address". Handing a third
-  // party the caller's address is not something borrowing two flows should
-  // do, and stripping cf-connecting-ip while forwarding x-forwarded-for would
-  // just be the same leak under a different name.
-  "x-real-ip",
-  "x-forwarded-for",
-  "true-client-ip",
-]);
-
-// Response headers we must NOT copy back (the runtime re-computes encoding
-// and length; set-cookie is filtered and re-emitted via getSetCookie below).
 const STRIP_RESPONSE = new Set([
   "content-encoding",
   "content-length",
@@ -156,35 +106,9 @@ const STRIP_RESPONSE = new Set([
   "connection",
   "set-cookie",
 ]);
-
-// ...and the whole access-control-* family, which the AppView answers for its
-// OWN frontends. Re-publishing upstream's CORS grant under cohereboulder.org
-// would let a third origin make credentialed calls against session-bearing
-// endpoints on this domain. Same-origin is the entire design here; the
-// browser never needs a preflight to reach its own site.
 const STRIP_RESPONSE_PREFIX = "access-control-";
 
-/**
- * regenOS's own cookies, and nothing else. `__Host-rs_session` is the session
- * and `__Host-rs_pending` is the signup wizard's state; the admin portal's
- * `cohere_session` shares this origin and must never leave it.
- */
-const RELAY_COOKIE_PREFIX = "__Host-rs_";
-
-/** The subset of the browser's Cookie header the AppView is allowed to see. */
-export function relayableCookies(header: string | null): string | null {
-  if (!header) return null;
-  const kept = header
-    .split(";")
-    .map((pair) => pair.trim())
-    .filter((pair) => pair.startsWith(RELAY_COOKIE_PREFIX));
-  return kept.length ? kept.join("; ") : null;
-}
-
-/** A Set-Cookie line is relayed only if it names one of regenOS's own cookies. */
-function isRelayableSetCookie(line: string): boolean {
-  return line.trimStart().startsWith(RELAY_COOKIE_PREFIX);
-}
+// Scope refusals: SCOPE_REFUSAL_CODES in techne-oauth.ts says which upstream answers count.
 
 function json(data: unknown, status: number): Response {
   return new Response(JSON.stringify(data), {
@@ -194,7 +118,12 @@ function json(data: unknown, status: number): Response {
 }
 
 export function isRegenosLoginEnabled(env: RegenosAuthEnv): boolean {
-  return env.REGENOS_LOGIN_ENABLED?.trim() === "true";
+  return isTechneEnabled(env);
+}
+
+/** Whether this request carries a COhere Techne session cookie. */
+export function hasSessionCookie(request: Request): boolean {
+  return hasTechneSessionCookie(request);
 }
 
 /** Why a putCircleProfile body can't be forwarded, or null if it can. */
@@ -219,13 +148,281 @@ function profileProblem(body: ArrayBuffer | undefined): string | null {
   return null;
 }
 
-/** The Cache API's default namespace (workers-types aren't wired in this repo). */
 const edgeCache = (caches as unknown as { default: Cache }).default;
 
+// ATProto TID generator (13 base32-sortable chars).
+const B32 = "234567abcdefghijklmnopqrstuvwxyz";
+let lastTidUs = 0n;
+function mintTid(): string {
+  let us = BigInt(Date.now()) * 1000n;
+  if (us <= lastTidUs) us = lastTidUs + 1n;
+  lastTidUs = us;
+  let v = (us << 10n) | BigInt(Math.floor(Math.random() * 1024));
+  let s = "";
+  for (let i = 0; i < 13; i += 1) {
+    s = B32[Number(v & 31n)] + s;
+    v >>= 5n;
+  }
+  return s;
+}
+
+interface RsvpRecordRow {
+  uri?: string;
+  value?: { subject?: { uri?: string }; status?: string; createdAt?: string };
+}
+
+function rsvpStatusOf(raw: unknown): "going" | "interested" | "notgoing" | null {
+  const s = typeof raw === "string" ? raw.replace(`${RSVP_COLLECTION}#`, "") : "";
+  return s === "going" || s === "interested" || s === "notgoing" ? s : null;
+}
+
+/** The person's Techne session is gone (no OAuth row, or the PDS refused the token): sign in again. */
+class SessionGone extends Error {}
+
+/** Upstream PDS or token refresh is temporarily unavailable (keep the stored session intact). */
+class UpstreamUnavailable extends Error {}
+
+function pdsFetchErrorResponse(reason: PdsSessionFetchFailureReason): Response {
+  if (reason === "session_gone") {
+    return json({ error: "AuthRequired", message: "Please sign in with Techne again." }, 401);
+  }
+  // 502 like every other UpstreamUnavailable here: the frontend translates that status.
+  return json({ error: "UpstreamUnavailable", message: "Can't reach Techne right now." }, 502);
+}
+
+async function readOwnRsvp(
+  env: RegenosAuthEnv,
+  did: string,
+  eventUri: string,
+  origin: string,
+): Promise<{ rkey: string; status: "going" | "interested" | "notgoing" | null } | null> {
+  let cursor: string | undefined;
+  const matches: { rkey: string; status: "going" | "interested" | "notgoing" | null; createdAt: string }[] = [];
+  for (let page = 0; page < 10; page += 1) {
+    const qs = new URLSearchParams({ repo: did, collection: RSVP_COLLECTION, limit: "100" });
+    if (cursor) qs.set("cursor", cursor);
+    const fetched = await pdsSessionFetch(env, did, "GET", `/xrpc/com.atproto.repo.listRecords?${qs}`, { origin });
+    // A failed read must not look like "no RSVP yet": the caller would mint a second record.
+    if (!fetched.ok) {
+      if (fetched.reason === "session_gone") throw new SessionGone();
+      throw new UpstreamUnavailable();
+    }
+    const res = fetched.response;
+    if (res.status === 401) throw new SessionGone();
+    if (!res.ok) throw new Error(`listRecords ${res.status}`);
+    const data = (await res.json().catch(() => ({}))) as { records?: RsvpRecordRow[]; cursor?: string };
+    const rows = Array.isArray(data.records) ? data.records : [];
+    for (const row of rows) {
+      if (row.value?.subject?.uri !== eventUri || typeof row.uri !== "string") continue;
+      const rkey = row.uri.split("/").pop();
+      if (!rkey) continue;
+      matches.push({
+        rkey,
+        status: rsvpStatusOf(row.value.status),
+        createdAt: typeof row.value.createdAt === "string" ? row.value.createdAt : "",
+      });
+    }
+    if (!data.cursor || rows.length === 0) break;
+    cursor = data.cursor;
+  }
+  matches.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return matches[0] ? { rkey: matches[0].rkey, status: matches[0].status } : null;
+}
+
+async function resolveEventCid(env: RegenosAuthEnv, base: string, eventDid: string, eventRkey: string): Promise<string | null> {
+  const atUri = `at://${eventDid}/${EVENT_COLLECTION}/${eventRkey}`;
+  try {
+    const res = await fetch(`${base}/xrpc/social.scenius.getEvent?${new URLSearchParams({ uri: atUri })}`, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    });
+    if (res.ok) {
+      const data = (await res.json().catch(() => ({}))) as { cid?: unknown };
+      if (typeof data.cid === "string" && data.cid) return data.cid;
+    }
+  } catch {
+    // Fall through to PDS getRecord below.
+  }
+
+  const pds = env.REGENOS_PDS_URL?.trim().replace(/\/+$/, "");
+  if (pds && env.REGENOS_PDS_DID?.trim() === eventDid) {
+    try {
+      const qs = new URLSearchParams({ repo: eventDid, collection: EVENT_COLLECTION, rkey: eventRkey });
+      const res = await fetch(`${pds}/xrpc/com.atproto.repo.getRecord?${qs}`, {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      });
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { cid?: unknown };
+        if (typeof data.cid === "string" && data.cid) return data.cid;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+/** Whether the event takes RSVPs by approval only (true), is open (false), or the read failed (null). */
+async function readApprovalMode(base: string, eventDid: string, eventRkey: string): Promise<boolean | null> {
+  try {
+    const qs = new URLSearchParams({ eventDid, eventRkey });
+    const res = await fetch(`${base}/xrpc/social.scenius.getEventAttendance?${qs}`, {
+      headers: { Accept: "application/json" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => ({}))) as { attendance?: unknown };
+    return data.attendance === "open" ? false : data.attendance === "approval" ? true : null;
+  } catch {
+    return null;
+  }
+}
+
+async function handleRsvp(request: Request, env: RegenosAuthEnv, base: string, url: URL): Promise<Response> {
+  if (request.method !== "POST") return json({ error: "NotFound" }, 404);
+  const refused = refuseCrossSiteWrite(request);
+  if (refused) return refused;
+
+  const session = await readTechneSession(request, env);
+  if (!session) return json({ error: "AuthRequired", message: "Sign in to RSVP." }, 401);
+
+  let body: { eventDid?: unknown; eventRkey?: unknown; intent?: unknown };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return json({ error: "InvalidRequest", message: "Invalid JSON body." }, 400);
+  }
+  const eventDid = typeof body.eventDid === "string" ? body.eventDid.trim() : "";
+  const eventRkey = typeof body.eventRkey === "string" ? body.eventRkey.trim() : "";
+  const intent = body.intent === "going" || body.intent === "notgoing" ? body.intent : null;
+  if (!eventDid.startsWith("did:") || !eventRkey || !intent) {
+    return json({ error: "InvalidRequest", message: "Missing event or RSVP intent." }, 400);
+  }
+
+  const origin = publicOrigin(env, url);
+  const eventUri = `at://${eventDid}/${EVENT_COLLECTION}/${eventRkey}`;
+  const [cid, existing, approvalOnly] = await Promise.all([
+    resolveEventCid(env, base, eventDid, eventRkey),
+    readOwnRsvp(env, session.did, eventUri, origin).then(
+      (found) => ({ ok: true as const, found }),
+      (err: unknown) => ({
+        ok: false as const,
+        found: null,
+        gone: err instanceof SessionGone,
+      }),
+    ),
+    readApprovalMode(base, eventDid, eventRkey),
+  ]);
+  // No CID means no event record to point at (deleted or unknown): a strongRef needs one.
+  if (!cid) return json({ error: "EventNotFound", message: "That event isn't open for RSVPs." }, 404);
+  // Without the person's own RSVPs we can't tell an update from a first RSVP; writing anyway would
+  // leave a second, contradicting record.
+  if (!existing.ok) {
+    return pdsFetchErrorResponse(existing.gone ? "session_gone" : "unavailable");
+  }
+  const rkey = existing.found?.rkey ?? mintTid();
+  const record = {
+    $type: RSVP_COLLECTION,
+    subject: { uri: eventUri, cid },
+    status: `${RSVP_COLLECTION}#${intent}`,
+    createdAt: new Date().toISOString(),
+  };
+
+  const putFetched = await pdsSessionFetch(env, session.did, "POST", "/xrpc/com.atproto.repo.putRecord", {
+    origin,
+    contentType: "application/json",
+    body: JSON.stringify({
+      repo: session.did,
+      collection: RSVP_COLLECTION,
+      rkey,
+      record,
+    }),
+  });
+  if (!putFetched.ok) return pdsFetchErrorResponse(putFetched.reason);
+  const putRes = putFetched.response;
+  if (!putRes.ok) {
+    const errBody = (await putRes.json().catch(() => ({}))) as { error?: string; message?: string };
+    return json(
+      { error: errBody.error ?? "RsvpFailed", message: errBody.message ?? "Could not save your RSVP." },
+      putRes.status === 401 ? 401 : putRes.status >= 500 ? 502 : putRes.status,
+    );
+  }
+
+  const putData = (await putRes.json().catch(() => ({}))) as { uri?: string };
+  const rsvpUri = putData.uri ?? `at://${session.did}/${RSVP_COLLECTION}/${rkey}`;
+  // Courtesy platform index hint so the AppView updates counts promptly.
+  await pdsSessionFetch(env, session.did, "POST", "/xrpc/pub.techne.draft.sync.indexRecord", {
+    origin,
+    contentType: "application/json",
+    proxy: platformProxyHeader(env),
+    body: JSON.stringify({ uri: rsvpUri }),
+  }).catch(() => {});
+
+  await attendanceCache.delete(attendanceKey(eventDid, eventRkey)).catch(() => {});
+
+  // The seat follows the event's own attendance mode, read from the AppView, never the request body.
+  // If that read failed, "requested" is the answer that never overstates.
+  const state = intent === "going" ? (approvalOnly === false ? "confirmed" : "requested") : "none";
+  return json({ state }, 200);
+}
+
+async function handleAttendance(request: Request, env: RegenosAuthEnv, base: string, url: URL): Promise<Response> {
+  if (request.method !== "GET") return json({ error: "NotFound" }, 404);
+  let upstream: Response;
+  try {
+    upstream = await fetch(`${base}/xrpc/social.scenius.getEventAttendance${url.search}`, {
+      headers: { Accept: "application/json" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    });
+  } catch {
+    return json({ error: "UpstreamUnavailable", message: "Can't reach Techne right now." }, 502);
+  }
+  if (!upstream.ok) return copyResponse(upstream);
+
+  const data = (await upstream.json().catch(() => ({}))) as {
+    attendance?: string;
+    guests?: { did?: string }[];
+    mySeat?: string | null;
+  } & Record<string, unknown>;
+
+  const session = await readTechneSession(request, env);
+  if (!session) {
+    return json({ ...data, mySeat: null }, 200);
+  }
+
+  const eventDid = url.searchParams.get("eventDid") ?? "";
+  const eventRkey = url.searchParams.get("eventRkey") ?? "";
+  const inGuests = Array.isArray(data.guests) && data.guests.some((g) => g?.did === session.did);
+  let mySeat: string | null = inGuests ? "confirmed" : null;
+
+  if (eventDid && eventRkey) {
+    const eventUri = `at://${eventDid}/${EVENT_COLLECTION}/${eventRkey}`;
+    const own = await readOwnRsvp(env, session.did, eventUri, publicOrigin(env, url)).catch(() => null);
+    if (own) {
+      if (own.status === "notgoing") mySeat = null;
+      else if (own.status === "going") mySeat = inGuests ? "confirmed" : data.attendance === "approval" ? "requested" : "confirmed";
+    }
+  }
+  return json({ ...data, mySeat }, 200);
+}
+
+function copyResponse(upstream: Response, overrideBody?: BodyInit | null): Response {
+  const out = new Response(overrideBody !== undefined ? overrideBody : upstream.body, { status: upstream.status });
+  upstream.headers.forEach((value, key) => {
+    const lower = key.toLowerCase();
+    if (STRIP_RESPONSE.has(lower) || lower.startsWith(STRIP_RESPONSE_PREFIX)) return;
+    out.headers.set(key, value);
+  });
+  out.headers.set("Cache-Control", "no-store");
+  return out;
+}
+
 /**
- * GET/POST /xrpc/:nsid → the regenOS AppView, cookies and all.
- * Everything that isn't an allowlisted method on an enabled flag is one
- * uniform 404 — indistinguishable from the route not existing.
+ * GET/POST /xrpc/:nsid — COhere's allowlisted XRPC surface.
+ * Everything that isn't an allowlisted method on an enabled flag is one uniform 404.
  */
 export async function handleXrpcProxy(
   request: Request,
@@ -245,17 +442,114 @@ export async function handleXrpcProxy(
     return json({ error: "NotFound" }, 404);
   }
 
-  const headers = new Headers();
-  request.headers.forEach((value, key) => {
-    if (!STRIP_REQUEST.has(key.toLowerCase())) headers.set(key, value);
-  });
-  const cookie = relayableCookies(request.headers.get("Cookie"));
-  if (cookie) headers.set("Cookie", cookie);
+  // Local Techne session & sign-out
+  if (nsid === "social.scenius.getSession") {
+    if (request.method !== "GET") return json({ error: "NotFound" }, 404);
+    const session = await readTechneSession(request, env);
+    if (!session) return json({}, 200);
+    return json({ did: session.did, handle: session.handle, kind: "user" }, 200);
+  }
 
-  const PROFILE_PUT = "social.scenius.putCircleProfile";
+  if (nsid === "social.scenius.logout") {
+    return signOutTechneSession(request, env, url);
+  }
+
+  // Public anonymous roster read
+  if (nsid === "social.scenius.getSceneMembers") {
+    if (request.method !== "GET") return json({ error: "NotFound" }, 404);
+    try {
+      const upstream = await fetch(`${base}/xrpc/social.scenius.getSceneMembers${url.search}`, {
+        headers: { Accept: "application/json" },
+        redirect: "manual",
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      });
+      return copyResponse(upstream);
+    } catch {
+      return json({ error: "UpstreamUnavailable", message: "Can't reach Techne right now." }, 502);
+    }
+  }
+
+  // Attendance + RSVP via ATProto PDS records
+  if (nsid === "social.scenius.getEventAttendance") {
+    return handleAttendance(request, env, base, url);
+  }
+  if (nsid === "social.scenius.rsvp") {
+    return handleRsvp(request, env, base, url);
+  }
+
   let postBody: ArrayBuffer | undefined;
   if (request.method === "POST") postBody = await request.arrayBuffer();
 
+  // Event writes (createEvent / updateEvent / deleteEvent): Builder+ on COhere roster
+  if (EVENT_WRITE_NSIDS.has(nsid)) {
+    if (request.method !== "POST") return json({ error: "NotFound" }, 404);
+    const refused = refuseCrossSiteWrite(request);
+    if (refused) return refused;
+    const session = await readTechneSession(request, env);
+    if (!session) return json({ error: "AuthRequired", message: "Sign in to manage events." }, 401);
+    const roster = await readRoster(env);
+    if (!roster) return json({ error: "RosterUnavailable", message: "We can't check hosting access right now." }, 503);
+    const entry = roster.find((m) => m.did === session.did);
+    if (!entry || !BUILDER_ROLES.has(entry.role)) {
+      return json({ error: "NotAuthorized", message: "Only builders and organizers can manage events." }, 403);
+    }
+
+    let authority: string | undefined;
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(postBody)) as { authority?: unknown };
+      if (typeof parsed.authority === "string") authority = parsed.authority;
+    } catch {
+      // let upstream validate malformed JSON
+    }
+
+    const fetched = await pdsSessionFetch(env, session.did, "POST", `/xrpc/${nsid}`, {
+      origin: publicOrigin(env, url),
+      contentType: "application/json",
+      proxy: platformProxyHeader(env),
+      body: postBody,
+    });
+    if (!fetched.ok) return pdsFetchErrorResponse(fetched.reason);
+    let upstream: Response = fetched.response;
+
+    // If upstream PDS/AppView refuses the OAuth scope for a verified Builder+ writing to our
+    // collective and the site service token is configured, fall back to the verified service token.
+    const svcToken = env.REGENOS_SERVICE_TOKEN?.trim();
+    const pinnedScene = env.REGENOS_COLLECTIVE_DID?.trim();
+    if (
+      (upstream.status === 401 || upstream.status === 403) &&
+      svcToken &&
+      pinnedScene &&
+      authority === pinnedScene
+    ) {
+      const errData = (await upstream.clone().json().catch(() => ({}))) as { error?: string };
+      if (errData.error && SCOPE_REFUSAL_CODES.has(errData.error)) {
+        try {
+          upstream = await fetch(`${base}/xrpc/${nsid}`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "application/json",
+              Authorization: `Bearer ${svcToken}`,
+            },
+            body: postBody,
+            redirect: "manual",
+            signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+          });
+        } catch {
+          return json({ error: "UpstreamUnavailable", message: "Can't reach Techne right now." }, 502);
+        }
+      }
+    }
+
+    if (upstream.ok) {
+      await Promise.all(
+        EVENT_LISTING_PATHS.map((path) => edgeCache.delete(new Request(new URL(path, url).toString())).catch(() => {})),
+      );
+    }
+    return copyResponse(upstream);
+  }
+
+  // Circle methods (Board & People)
   if (CIRCLE_NSIDS.has(nsid)) {
     const pinned = env.REGENOS_COLLECTIVE_DID?.trim();
     let asked: unknown;
@@ -271,170 +565,90 @@ export async function handleXrpcProxy(
     if (!pinned) return json({ error: "NotConfigured", message: "The members area isn't set up yet." }, 503);
     if (asked !== pinned) return json({ error: "InvalidRequest", message: "That isn't our collective." }, 400);
 
-    // Cookie-authenticated writes: no cross-site callers, JSON bodies only.
     if (request.method === "POST") {
       const refused = refuseCrossSiteWrite(request);
       if (refused) return refused;
     }
 
-    // The members area is for members. regenOS will answer any signed-in
-    // account, so the roster is checked here, with the verified session DID,
-    // before anything is forwarded.
-    const did = await readVerifiedSessionDid(request, env);
-    if (!did) return json({ error: "AuthRequired", message: "Sign in to see the members area." }, 401);
-    const member = await isRosterMember(env, did);
+    const session = await readTechneSession(request, env);
+    if (!session) return json({ error: "AuthRequired", message: "Sign in to see the members area." }, 401);
+    const member = await isRosterMember(env, session.did);
     if (member === null) return json({ error: "RosterUnavailable", message: "We can't check membership right now." }, 503);
     if (!member) return json({ error: "NotAMember", message: "This is for COhere members." }, 403);
-  }
 
-  // Moderation can't be skipped: without the D1 binding, fail closed rather
-  // than hand over an unfiltered page.
-  if (MODERATED_NSIDS.has(nsid) && !env.cohere) {
-    return json({ error: "ModerationUnavailable", message: "The Board can't load right now." }, 502);
-  }
-
-  if (nsid === PROFILE_PUT) {
-    // regenOS accepts any URI in `links`; members see these as clickable links,
-    // so nothing but http(s) goes in (a `javascript:` link would run on click).
-    const problem = profileProblem(postBody);
-    if (problem) return json({ error: "InvalidRequest", message: problem }, 400);
-  }
-
-  const init: RequestInit = {
-    method: request.method,
-    headers,
-    // 3xx passes through to the browser — verifyEmail's `302 /` carries the
-    // session cookie, and only the browser may follow it.
-    redirect: "manual",
-    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-  };
-  if (postBody) init.body = postBody;
-
-  let upstream: Response;
-  try {
-    upstream = await fetch(`${base}/xrpc/${nsid}${url.search}`, init);
-  } catch {
-    // Same posture as the site's other upstream failures: a human-readable
-    // 502, never a stack trace.
-    return json({ error: "UpstreamUnavailable", message: "Can't reach regenOS right now." }, 502);
-  }
-
-  // Returning-user redirects belong on this origin. Never relay an external
-  // Location (or its cookies) from an upstream response into the browser.
-  const location = upstream.headers.get("Location");
-  let redirect: URL | undefined;
-  if (location !== null) {
-    try {
-      redirect = new URL(location, url);
-      if (redirect.origin !== url.origin || redirect.username || redirect.password) {
-        throw new Error("External redirect");
-      }
-    } catch {
-      await upstream.body?.cancel().catch(() => {});
-      return json({ error: "InvalidUpstreamRedirect", message: "Invalid sign-in redirect." }, 502);
-    }
-  }
-
-  // A landed event write makes the edge-cached /api/events listing stale;
-  // drop it here, where the write flows through, so the calendar page's next
-  // refetch shows the change (worker/src/events.ts caches for 300s).
-  if (EVENT_WRITE_NSIDS.has(nsid) && upstream.ok) {
-    await Promise.all(EVENT_LISTING_PATHS.map((path) => edgeCache.delete(new Request(new URL(path, url).toString())).catch(() => {})));
-  }
-
-  // A landed RSVP changes who is confirmed for that event; drop our short-lived
-  // copy so the member's own profile reflects their click straight away.
-  if (nsid === "social.scenius.rsvp" && upstream.ok && postBody) {
-    try {
-      const { eventDid, eventRkey } = JSON.parse(new TextDecoder().decode(postBody)) as { eventDid?: unknown; eventRkey?: unknown };
-      if (typeof eventDid === "string" && typeof eventRkey === "string") await attendanceCache.delete(attendanceKey(eventDid, eventRkey)).catch(() => {});
-    } catch {
-      // A body we can't read just means the copy ages out on its own.
-    }
-  }
-
-  let outBody: BodyInit | null = upstream.body;
-  if (MODERATED_NSIDS.has(nsid) && upstream.ok && env.cohere) {
-    // Hidden/held posts leave here, never reach the browser. If we cannot
-    // read moderation state we answer an error, not the unfiltered page.
-    try {
-      const page = (await upstream.json()) as { records?: CircleRecord[] } & Record<string, unknown>;
-      if (Array.isArray(page.records)) {
-        page.records = await moderateRecords(env as ModerationEnv, page.records, () => readVerifiedSessionDid(request, env));
-      }
-      outBody = JSON.stringify(page);
-    } catch {
+    if (MODERATED_NSIDS.has(nsid) && !env.cohere) {
       return json({ error: "ModerationUnavailable", message: "The Board can't load right now." }, 502);
     }
+
+    if (nsid === "social.scenius.putCircleProfile") {
+      const problem = profileProblem(postBody);
+      if (problem) return json({ error: "InvalidRequest", message: problem }, 400);
+    }
+
+    const fetched = await pdsSessionFetch(
+      env,
+      session.did,
+      request.method as "GET" | "POST",
+      `/xrpc/${nsid}${url.search}`,
+      {
+        origin: publicOrigin(env, url),
+        contentType: request.method === "POST" ? "application/json" : undefined,
+        proxy: platformProxyHeader(env),
+        body: postBody,
+      },
+    );
+    if (!fetched.ok) return pdsFetchErrorResponse(fetched.reason);
+    const upstream = fetched.response;
+
+    // If upstream PDS/AppView refuses circle scopes under OAuth, return a clear 403 instead of a misleading error.
+    if (upstream.status === 401 || upstream.status === 403) {
+      const errData = (await upstream.clone().json().catch(() => ({}))) as { error?: string; message?: string };
+      if (errData.error && SCOPE_REFUSAL_CODES.has(errData.error)) {
+        return json(
+          {
+            error: "ScopeUnavailable",
+            message:
+              "The members area isn't available through this Techne sign-in yet. Try signing out and signing in again, or check with the organizers.",
+          },
+          403,
+        );
+      }
+    }
+
+    let outBody: BodyInit | null | undefined;
+    if (MODERATED_NSIDS.has(nsid) && upstream.ok && env.cohere) {
+      try {
+        const page = (await upstream.json()) as { records?: CircleRecord[] } & Record<string, unknown>;
+        if (Array.isArray(page.records)) {
+          page.records = await moderateRecords(env as ModerationEnv, page.records, async () => session.did);
+        }
+        outBody = JSON.stringify(page);
+      } catch {
+        return json({ error: "ModerationUnavailable", message: "The Board can't load right now." }, 502);
+      }
+    }
+    return copyResponse(upstream, outBody);
   }
-  const out = new Response(outBody, { status: upstream.status });
-  upstream.headers.forEach((value, key) => {
-    const lower = key.toLowerCase();
-    if (STRIP_RESPONSE.has(lower) || lower.startsWith(STRIP_RESPONSE_PREFIX)) return;
-    out.headers.set(key, value);
-  });
-  if (redirect) {
-    if (nsid === "social.scenius.verifyEmail" && upstream.status >= 300 && upstream.status < 400 && redirect.pathname === "/") redirect.searchParams.set("signedIn", "1");
-    out.headers.set("Location", redirect.href);
-  }
-  // Auth responses must never be cached by anything between here and the tab.
-  out.headers.set("Cache-Control", "no-store");
-  // getSetCookie() preserves multiple Set-Cookie headers where a flat copy
-  // would coalesce them — relay each of the AppView's OWN `__Host-rs_`
-  // cookies onto cohereboulder.org, and drop anything else it tries to set
-  // on this origin.
-  const setCookies = upstream.headers.getSetCookie?.() ?? [];
-  for (const line of setCookies) {
-    if (isRelayableSetCookie(line)) out.headers.append("Set-Cookie", line);
-  }
-  return out;
+
+  return json({ error: "NotFound" }, 404);
 }
 
-/** Who regenOS says this browser is — the DID, from the verified session, or null. */
+/** Verified Techne session DID, or null. */
 export async function readVerifiedSessionDid(request: Request, env: RegenosAuthEnv): Promise<string | null> {
   return (await readVerifiedSession(request, env))?.did ?? null;
 }
 
-/** The verified session's DID and handle, or null (signed out, lane off, or regenOS unreachable). */
-export async function readVerifiedSession(request: Request, env: RegenosAuthEnv): Promise<{ did: string; handle: string | null } | null> {
-  const base = env.REGENOS_BASE_URL?.trim().replace(/\/+$/, "");
-  if (!isRegenosLoginEnabled(env) || !base) return null;
-  const headers = new Headers();
-  const cookie = relayableCookies(request.headers.get("Cookie"));
-  if (!cookie) return null;
-  headers.set("Cookie", cookie);
-  for (const name of ["Origin", "Sec-Fetch-Site"]) {
-    const value = request.headers.get(name);
-    if (value) headers.set(name, value);
-  }
-  try {
-    const response = await fetch(`${base}/xrpc/social.scenius.getSession`, {
-      headers, redirect: "manual", signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-    });
-    if (!response.ok) return null;
-    const data = (await response.json()) as { did?: unknown; handle?: unknown };
-    return typeof data.did === "string" ? { did: data.did, handle: typeof data.handle === "string" ? data.handle : null } : null;
-  } catch {
-    return null;
-  }
+/** Verified Techne session DID and handle, or null. */
+export async function readVerifiedSession(
+  request: Request,
+  env: RegenosAuthEnv,
+): Promise<{ did: string; handle: string | null } | null> {
+  const session = await readTechneSession(request, env);
+  return session ? { did: session.did, handle: session.handle } : null;
 }
 
-/** Owner-only read for the registration lookup; never expose contact data through the proxy. */
+/** Verified home-PDS email from the Techne session, or null. */
 export async function readVerifiedSessionEmail(request: Request, env: RegenosAuthEnv): Promise<string | null> {
-  const base = env.REGENOS_BASE_URL?.trim().replace(/\/+$/, "");
-  if (!isRegenosLoginEnabled(env) || !base) return null;
-  const headers = new Headers();
-  const cookie = relayableCookies(request.headers.get("Cookie"));
-  if (cookie) headers.set("Cookie", cookie);
-  for (const name of ["Origin", "Sec-Fetch-Site"]) {
-    const value = request.headers.get(name);
-    if (value) headers.set(name, value);
-  }
-  const response = await fetch(`${base}/xrpc/social.scenius.getMyContactPref`, {
-    headers, redirect: "manual", signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-  });
-  if (!response.ok) throw new Error("Contact read unavailable");
-  const data = await response.json() as { channels?: { kind?: string; address?: string; verified?: boolean }[] };
-  const email = data.channels?.find(channel => channel.kind === "email" && channel.verified === true && typeof channel.address === "string")?.address;
-  return email?.trim().toLowerCase() || null;
+  if (!isRegenosLoginEnabled(env)) return null;
+  return readTechneSessionEmail(request, env);
 }

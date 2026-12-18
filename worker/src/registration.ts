@@ -4,7 +4,7 @@
 // the email in it. Two rules follow, both enforced by the submit route in
 // index.ts using what this file answers:
 //   * Signed in on regenOS with a verified email: the registration is theirs.
-//     The email comes from the session (getMyContactPref), never the body, and
+//     The email comes from the verified Techne session (PDS getSession), never the body, and
 //     they may edit their own answers.
 //   * Anyone else: a new registration is stored as before, but an email that
 //     already has one for this form is never overwritten — the page asks them
@@ -19,10 +19,10 @@
 
 import { fetchRoster, protectedHandle, type RegenosServiceEnv } from "./regenos-service";
 import {
-  handleXrpcProxy,
+  hasSessionCookie,
+  isRegenosLoginEnabled,
   readVerifiedSession,
   readVerifiedSessionEmail,
-  relayableCookies,
   type RegenosAuthEnv,
 } from "./regenos-auth";
 
@@ -37,7 +37,7 @@ export type Registrant =
 
 /** Who is submitting, as far as regenOS can vouch for it. */
 export async function readRegistrant(request: Request, env: RegenosAuthEnv): Promise<Registrant> {
-  if (!relayableCookies(request.headers.get("Cookie"))) return { kind: "anonymous" };
+  if (!hasSessionCookie(request)) return { kind: "anonymous" };
   const session = await readVerifiedSession(request, env);
   if (!session) return { kind: "anonymous" };
   let email: string | null;
@@ -66,11 +66,9 @@ interface SavedRow {
 export async function handleMyRegistration(request: Request, env: Env, _ctx?: ExecutionContext): Promise<Response> {
   const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
   if (request.method !== "GET") return json({ error: "MethodNotAllowed" }, 405);
-  const url = new URL("/xrpc/social.scenius.getSession", request.url);
-  const response = await handleXrpcProxy(new Request(url, { headers: request.headers }), env, url);
-  if (!response.ok) return json({ error: "SessionUnavailable" }, response.status);
-  const session = await response.json() as { did?: string; handle?: string };
-  if (!session.did) return json({ error: "Unauthorized" }, 401);
+  if (!isRegenosLoginEnabled(env)) return json({ error: "SessionUnavailable" }, 404);
+  const session = await readVerifiedSession(request, env);
+  if (!session?.did) return json({ error: "Unauthorized" }, 401);
   let email: string | null;
   try { email = await readVerifiedSessionEmail(request, env); }
   catch { return json({ error: "RegistrationUnavailable" }, 502); }

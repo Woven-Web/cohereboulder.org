@@ -37,7 +37,8 @@ import {
 import { CALENDAR_FEED_PATH, handleCalendarFeed } from "./calendar-feed";
 import { handleEventDetailWithArchive, handleEventsList, type EventsEnv } from "./events";
 import { decorateAssetResponse, handleSitemap } from "./seo";
-import { handleXrpcProxy, isRegenosLoginEnabled, relayableCookies, type RegenosAuthEnv } from "./regenos-auth";
+import { handleXrpcProxy, hasSessionCookie, isRegenosLoginEnabled, type RegenosAuthEnv } from "./regenos-auth";
+import { handleTechneOAuth, type TechneOAuthEnv } from "./techne-oauth";
 // --- admin event + access management (feat/admin-events-access) ---
 import {
   handleAdminAccessInvite,
@@ -93,7 +94,7 @@ import {
   type AuthEnv,
 } from "./auth";
 
-interface Env extends CompanionEnv, NotifyEnv, HarvestEnv, AuthEnv, AdminGateEnv, EventsEnv, RegenosAuthEnv, RegenosServiceEnv, ProposalsEnv, RsvpEnv, CheckinEnv, NewsletterEnv, ResendWebhookEnv {
+interface Env extends CompanionEnv, NotifyEnv, HarvestEnv, AuthEnv, AdminGateEnv, EventsEnv, RegenosAuthEnv, TechneOAuthEnv, RegenosServiceEnv, ProposalsEnv, RsvpEnv, CheckinEnv, NewsletterEnv, ResendWebhookEnv {
   SIGNUPS: KVNamespace;
   cohere: D1Database;
   COHERE_AUTH: KVNamespace;
@@ -354,6 +355,11 @@ export default {
     if (url.pathname === "/api/me") return handleMe(env, request);
     if (url.pathname === "/api/me/registration") return handleMyRegistration(request, env, ctx);
 
+    if (path.startsWith("/techne/")) {
+      const oauthRes = await handleTechneOAuth(request, env, url);
+      if (oauthRes) return oauthRes;
+    }
+
     if (path === "/xrpc" || path.startsWith("/xrpc/")) {
       return handleXrpcProxy(request, env, url);
     }
@@ -420,7 +426,7 @@ export default {
         ((request.method === "POST" && (path === "/api/auth/request" || path === "/api/auth/verify")) ||
           (request.method === "GET" && path === "/api/auth/callback"))
       ) {
-        return json({ error: "Email sign-in is turned off. Sign in with your regenOS account." }, 404);
+        return json({ error: "Email sign-in is turned off. Sign in with your Techne account." }, 404);
       }
 
       if (request.method === "POST" && path === "/api/auth/request") {
@@ -1105,7 +1111,7 @@ export default {
       // Signed in with a verified email, the registration is the caller's own
       // and the email comes from the session, never the body. The session is
       // a cookie, so this write refuses cross-site callers.
-      if (relayableCookies(request.headers.get("Cookie"))) {
+      if (hasSessionCookie(request)) {
         const refused = refuseCrossSiteWrite(request);
         if (refused) return refused;
       }

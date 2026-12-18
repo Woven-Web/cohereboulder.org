@@ -93,7 +93,9 @@ for (const [w, h] of SIZES) {
 
 
 // ───────────── Register stays reachable; hybrid pages under the Almanac chrome ─────────────
-const HYBRID = ["/login?token=bogus", "/propose", "/co-create", "/archive", "/archive/2024", "/join-2025", "/presskit", "/join/test-token", "/no-such-page"];
+// /login is not here: with Techne sign-in off (this lane) it hands over to /admin's "sign-in unavailable"
+// page, and the old magic-link "invalid link" screen it used to show is retired. ecology-e2e covers /login.
+const HYBRID = ["/propose", "/co-create", "/archive", "/archive/2024", "/join-2025", "/presskit", "/join/test-token", "/no-such-page"];
 for (const [w, h] of [[360, 780], [1280, 800]]) {
   const { context, page, errors } = await session({ width: w, height: h });
   // regenOS sign-in ON: the case that used to squeeze Register out of the phone masthead.

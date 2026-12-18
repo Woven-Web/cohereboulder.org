@@ -7,7 +7,7 @@ vi.hoisted(() => {
 
 import { signLink, verifyLink } from "./notify-core";
 import { handleNotify, type NotifyRouteEnv } from "./notify";
-import { testD1, testKV } from "./test-d1";
+import { seedTechneSession, testD1, testKV } from "./test-d1";
 
 const ME = "did:plc:me";
 const PEER = "did:plc:peer";
@@ -17,12 +17,11 @@ const DEVICE = "00000000-0000-4000-8000-000000000001";
 const KEYS = { endpoint: "https://fcm.googleapis.com/fcm/send/abc", p256dh: "pub", auth: "secret" };
 
 let env: NotifyRouteEnv & { cohere: ReturnType<typeof testD1> };
-let sessions: Record<string, { did: string; email?: string | null }>;
+let cookies: Record<string, string>;
 let mailSent: { to: string; subject: string; text: string }[];
 
-beforeEach(() => {
+beforeEach(async () => {
   mailSent = [];
-  sessions = { me: { did: ME, email: "me@example.org" }, peer: { did: PEER, email: null } };
   env = {
     cohere: testD1(["../schema.sql"]),
     COHERE_AUTH: testKV(),
@@ -30,16 +29,11 @@ beforeEach(() => {
     NOTIFY_LINK_SECRET: SECRET, PUBLIC_BASE_URL: BASE,
     SEND_EMAIL: { send: async (message: { raw?: unknown }) => { mailSent.push({ to: "", subject: "", text: String(message.raw ?? "") }); } },
   } as never;
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = new URL(String(input));
-    const who = /__Host-rs_session=([^;]+)/.exec(new Headers(init?.headers).get("Cookie") ?? "")?.[1];
-    const session = who ? sessions[who] : undefined;
-    if (url.pathname.endsWith("getSession")) return Response.json(session ? { did: session.did } : {});
-    if (url.pathname.endsWith("getMyContactPref")) {
-      return session?.email ? Response.json({ channels: [{ kind: "email", address: session.email, verified: true }] }) : Response.json({ channels: [] });
-    }
-    return Response.json({});
-  }));
+  cookies = {
+    me: await seedTechneSession(env.cohere, { did: ME, handle: "me.techne.town", email: "me@example.org", emailConfirmed: true }),
+    peer: await seedTechneSession(env.cohere, { did: PEER, handle: "peer.techne.town", email: null, emailConfirmed: false }),
+  };
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({})));
 });
 afterEach(() => vi.unstubAllGlobals());
 
@@ -47,7 +41,7 @@ const call = (method: string, path: string, body?: unknown, who: string | null =
   handleNotify(
     new Request(`${BASE}${path}`, {
       method,
-      headers: { "Content-Type": "application/json", ...(who ? { Cookie: `__Host-rs_session=${who}; cohere_session=admin` } : {}), ...extra },
+      headers: { "Content-Type": "application/json", ...(who && cookies[who] ? { Cookie: `${cookies[who]}; cohere_session=admin` } : who ? { Cookie: "__Host-cohere_techne=invalid" } : {}), ...extra },
       body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
     }),
     env,
@@ -177,7 +171,9 @@ describe("GET/PUT /api/notify/settings", () => {
 
 describe("POST /api/notify/email", () => {
   it("caps verify mail to one address at 3 a day, across people", async () => {
-    sessions.p2 = { did: "did:plc:p2", email: null }; sessions.p3 = { did: "did:plc:p3", email: null }; sessions.p4 = { did: "did:plc:p4", email: null };
+    cookies.p2 = await seedTechneSession(env.cohere, { did: "did:plc:p2", email: null });
+    cookies.p3 = await seedTechneSession(env.cohere, { did: "did:plc:p3", email: null });
+    cookies.p4 = await seedTechneSession(env.cohere, { did: "did:plc:p4", email: null });
     const codes: number[] = [];
     for (const who of ["peer", "p2", "p3", "p4"]) codes.push((await call("POST", "/api/notify/email", { email: "same@example.org" }, who)).status);
     expect(codes).toEqual([200, 200, 200, 429]);
