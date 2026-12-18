@@ -18,6 +18,7 @@
 import { mkdir } from "node:fs/promises";
 import { chromium } from "playwright";
 import { LONG, seedEvents } from "./calendar-desktop-seed.mjs";
+import { signInBrowser } from "./lib/e2e-auth.mjs";
 
 const [base, mock, shots] = process.argv.slice(2);
 if (!base || !mock) { console.error("usage: node scripts/calendar-desktop-e2e.mjs <wrangler-dev-url> <regenos-mock-url> [shots-dir]"); process.exit(2); }
@@ -40,7 +41,7 @@ async function session({ width, height, member = null }) {
   const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1 });
   await context.clock.setFixedTime(new Date(NOON));
   await context.route("https://www.youtube.com/**", (r) => r.fulfill({ contentType: "text/html", body: "" }));
-  if (member) await context.addCookies([{ name: "__Host-rs_session", value: member, domain: "127.0.0.1", path: "/", secure: true, httpOnly: true, sameSite: "Lax" }]);
+  if (member) await signInBrowser(context, base, member);
   const page = await context.newPage();
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));

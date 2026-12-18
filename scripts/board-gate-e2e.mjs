@@ -11,6 +11,7 @@
 // Usage: node scripts/board-gate-e2e.mjs <worker-url> <mock-url> grants|fails
 
 import { chromium } from "playwright";
+import { signInBrowser } from "./lib/e2e-auth.mjs";
 
 const [target, mock, mode] = process.argv.slice(2);
 if (!target || !mock || !["grants", "fails"].includes(mode)) {
@@ -27,12 +28,12 @@ async function roleOf(did) {
 
 const browser = await chromium.launch();
 try {
+  expect((await roleOf("did:plc:mockregistrant")) === null, "precondition: registrant is not on the roster");
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: "block" });
-  await context.addCookies([{ name: "__Host-rs_session", value: "sess-registrant", domain: "127.0.0.1", path: "/", secure: true, httpOnly: true, sameSite: "Lax" }]);
+  await signInBrowser(context, target, "sess-registrant");
   const page = await context.newPage();
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
-  expect((await roleOf("did:plc:mockregistrant")) === null, "precondition: registrant is not on the roster");
 
   await page.goto(`${target}/board`, { waitUntil: "networkidle" });
   if (mode === "grants") {

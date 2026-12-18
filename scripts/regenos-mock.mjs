@@ -1,86 +1,56 @@
-// A tiny stand-in for the regenOS AppView, for exercising the sign-in and
-// event-hosting lane WITHOUT touching scenius.social — beginSignup against
-// prod would email a real inbox and mint real state.
+// Hermetic stand-in for the Techne PDS + ATProto OAuth 2.1 AS + Scenius AppView.
+// Exercises COhere's Sign in with Techne, RSVP, members Board/People, and
+// organizer/hosting lanes WITHOUT touching pds.techne.town or scenius.social.
 //
-// Point the Worker at it and flip the flag:
+// Point the Worker at it:
 //   node scripts/regenos-mock.mjs &                       # listens on :9944
 //   npx wrangler dev --port 8787 \
 //     --var REGENOS_LOGIN_ENABLED:true \
 //     --var REGENOS_BASE_URL:http://127.0.0.1:9944 \
+//     --var TECHNE_PDS_URL:http://127.0.0.1:9944 \
+//     --var TECHNE_PLC_URL:http://127.0.0.1:9944/plc \
 //     --var REGENOS_COLLECTIVE_DID:did:plc:mockscene
 //
-// It mimics the AppView's real contracts (onboarding.rs / event.rs / auth_routes.rs):
-//   * `__Host-` cookies with Secure + Path=/ + HttpOnly — the browser will
-//     only store them if the proxy relays Set-Cookie verbatim, which is the
-//     point of the whole exercise.
-//   * createCustodialAccount answers with TWO Set-Cookie headers (session +
-//     pending-clear), so a proxy that coalesces them fails visibly.
-//   * verifyEmail (the returning-user link) answers `302 Location: /` WITH
-//     the session cookie — the 3xx-passthrough proof.
-//   * getSession echoes the Origin / Sec-Fetch-Site / Cookie it received back
-//     as x-mock-saw-* response headers, so a curl through the proxy can prove
-//     the browser's own headers survive the hop — and that the caller's own
-//     `cohere_session` does NOT. It also answers with a hostile
-//     `Set-Cookie: cohere_session=…`, which the proxy must drop.
-//
-// It ALSO stands in for the admin lane the site drives server-side with its
-// own agent token (worker/src/regenos-service.ts):
-//   * createEvent / updateEvent / deleteEvent / getSceneMembers /
-//     setMembership / revokeMembership / proposeInvite accept EITHER a browser
-//     session cookie (the on-site host flow) or `Authorization: Bearer
-//     mock-token`. Any other bearer is refused the way production refuses an
-//     out-of-scope one: `NotAuthorized … (scope check)`. That is the tripwire
-//     for a Worker that ships with the wrong secret.
-//   * getEventAttendance answers ANONYMOUSLY, because production refuses that
-//     method to the agent token — a Worker that "helpfully" sends the bearer
-//     on a read would still pass here, so the reads are checked too: any
-//     bearer on getEvents / getEventAttendance is a hard 403.
-//   * proposeInvite answers with a raw invite token, so an end-to-end test can
-//     prove the Worker never passes it back to the browser.
-//
-// Organizer-gate personas (worker/src/admin-gate.ts) — set the
-// `__Host-rs_session` cookie to one of these values:
-//   sess-steward  sam.mock.test   steward  (no contact email on file)
-//   sess-builder  rosa.mock.test  builder  (verified contact email rosa@cohere.test)
-//   sess-member   mel.mock.test   member
-//   sess-outsider otto.mock.test  signed in, not on the roster at all
-//   sess-expired  getSession answers {} (a lapsed session)
-//   sess-registrant reg.mock.test  signed in, verified email reg@cohere.test, NOT on
-//                 the roster (registration editing + AUTO_MEMBER_ON_SIGNIN)
-// MOCK_SETMEMBERSHIP_ADDS=1 lets setMembership add someone not yet on the roster
-// (unset, it answers 404 as before — whether production adds is unverified).
-// Peepholes (not AppView methods): /__setRole?did=…&role=… changes a roster
-// role (role=none removes it), /__expire?token=…&on=1|0 expires or restores a
-// session, and /__sawCookies lists every Cookie header the mock was sent.
-//
-// Fixed tokens: /login?token=tok-good (new user), verifyEmail?token=tok-return,
-// and `mock-token` as the site's service credential.
+// Implements:
+//   * ATProto OAuth 2.1 metadata (/.well-known/oauth-protected-resource,
+//     /.well-known/oauth-authorization-server), PLC DID docs (/plc/:did),
+//     com.atproto.identity.resolveHandle, PAR (/oauth/par with DPoP nonce retry),
+//     authorize (/oauth/authorize with login_hint auto-approve OR browser picker),
+//     token (/oauth/token with PKCE S256 + refresh), and revocation (/oauth/revoke).
+//   * PDS endpoints (DPoP-authenticated): com.atproto.server.getSession,
+//     com.atproto.repo.putRecord / listRecords / getRecord,
+//     pub.techne.draft.sync.indexRecord.
+//   * AppView endpoints: getEvents, getEvent (with cid), getEventAttendance
+//     (anonymous only), getSceneMembers, setMembership, revokeMembership,
+//     proposeInvite, event writes (DPoP or service bearer), and circle methods
+//     (DPoP-authenticated).
+//   * Legacy retired endpoints (beginSignup, verifySignup, setSignupProfile,
+//     createCustodialAccount, verifyEmail, /scenes/<did>/calendar.ics) all 404.
+//   * Peepholes: /__setRole, /__expire, /__sawCookies, /__lastInvite.
 
+import crypto from "node:crypto";
 import { readFileSync } from "node:fs";
 import http from "node:http";
 
 const PORT = Number(process.env.PORT ?? 9944);
+const BASE = `http://127.0.0.1:${PORT}`;
 const SCENE_DID = "did:plc:mockscene";
 const USER_DID = "did:plc:mockuser";
 const USER_HANDLE = "tester.mock.test";
-const SESSION_COOKIE = "__Host-rs_session";
-const PENDING_COOKIE = "__Host-rs_pending";
-
-const COOKIE_ATTRS = "Path=/; Secure; HttpOnly; SameSite=Lax";
 
 /** The one bearer this mock honours — stand-in for REGENOS_SERVICE_TOKEN. */
 const SERVICE_TOKEN = "mock-token";
 const SERVICE_DID = "did:plc:mockservice";
 
-/** The seeded roster: the site's own identity, its minter, and one builder. */
 const PEER_DID = "did:plc:mockpeer";
 const PEER_HANDLE = "pia.mock.test";
 const OUTSIDER_DID = "did:plc:mockoutsider";
 const OUTSIDER_HANDLE = "ollie.mock.test";
 const STEWARD_DID = "did:plc:mockji";
+
 const members = new Map([
-  [SERVICE_DID, { did: SERVICE_DID, handle: "cohere-site.scenius.social", kind: "person", name: null, role: "steward" }],
-  ["did:plc:mockji", { did: "did:plc:mockji", handle: "claudeji.scenius.social", kind: "person", name: null, role: "steward" }],
+  [SERVICE_DID, { did: SERVICE_DID, handle: "cohere-site.techne.town", kind: "person", name: null, role: "steward" }],
+  ["did:plc:mockji", { did: "did:plc:mockji", handle: "claudeji.techne.town", kind: "person", name: null, role: "steward" }],
   ["did:plc:mockbuilder", { did: "did:plc:mockbuilder", handle: "rosa.mock.test", kind: "person", name: "Rosa Mock", role: "builder" }],
   [USER_DID, { did: USER_DID, handle: USER_HANDLE, kind: "person", name: null, role: "builder" }],
   [PEER_DID, { did: PEER_DID, handle: PEER_HANDLE, kind: "person", name: "Pia Mock", role: "member" }],
@@ -88,23 +58,119 @@ const members = new Map([
   ["did:plc:mockmember", { did: "did:plc:mockmember", handle: "mel.mock.test", kind: "person", name: "Mel Mock", role: "member" }],
 ]);
 
-/** Session cookie value → who it is. Anything else is the default mock user. */
-const PERSONAS = {
-  "sess-steward": { did: "did:plc:mocksteward", handle: "sam.mock.test" },
-  "sess-builder": { did: "did:plc:mockbuilder", handle: "rosa.mock.test", email: "rosa@cohere.test" },
-  "sess-member": { did: "did:plc:mockmember", handle: "mel.mock.test" },
-  "sess-outsider": { did: "did:plc:mockoutsider", handle: "otto.mock.test" },
-  "sess-registrant": { did: "did:plc:mockregistrant", handle: "reg.mock.test", email: "reg@cohere.test" },
-};
-const expiredSessions = new Set(["sess-expired"]);
-const sawCookies = [];
+/** Known accounts on the mock Techne PDS. */
+const ACCOUNTS = [
+  { did: USER_DID, handle: USER_HANDLE },
+  { did: "did:plc:mocksteward", handle: "sam.mock.test" },
+  { did: "did:plc:mockbuilder", handle: "rosa.mock.test", email: "rosa@cohere.test" },
+  { did: "did:plc:mockmember", handle: "mel.mock.test" },
+  { did: OUTSIDER_DID, handle: "otto.mock.test" },
+  { did: OUTSIDER_DID, handle: OUTSIDER_HANDLE },
+  { did: "did:plc:mockregistrant", handle: "reg.mock.test", email: "reg@cohere.test" },
+  { did: PEER_DID, handle: PEER_HANDLE },
+  { did: STEWARD_DID, handle: "claudeji.scenius.social" },
+  { did: STEWARD_DID, handle: "claudeji.techne.town" },
+];
 
-function sessionToken(req) {
-  const m = /(?:^|;\s*)__Host-rs_session=([^;]*)/.exec(req.headers.cookie ?? "");
-  return m ? m[1] : null;
+const PERSONA_ALIASES = {
+  "sess-1": USER_DID,
+  "sess-steward": "did:plc:mocksteward",
+  "sess-builder": "did:plc:mockbuilder",
+  "mock-builder": "did:plc:mockbuilder",
+  "sess-member": "did:plc:mockmember",
+  "mock-member": "did:plc:mockmember",
+  "sess-outsider": OUTSIDER_DID,
+  "mock-outsider": OUTSIDER_DID,
+  "sess-registrant": "did:plc:mockregistrant",
+  "mock-peer": PEER_DID,
+  "mock-steward": STEWARD_DID,
+};
+
+function findAccountByHint(hint) {
+  if (!hint) return null;
+  const clean = hint.trim().replace(/^@/, "").toLowerCase();
+  const byAlias = PERSONA_ALIASES[clean];
+  if (byAlias) return findAccountByDid(byAlias);
+  const byHandle = ACCOUNTS.find((a) => a.handle.toLowerCase() === clean);
+  if (byHandle) return byHandle;
+  const byDid = ACCOUNTS.find((a) => a.did.toLowerCase() === clean);
+  if (byDid) return byDid;
+  for (const m of members.values()) {
+    if (m.handle?.toLowerCase() === clean || m.did.toLowerCase() === clean) {
+      return { did: m.did, handle: m.handle };
+    }
+  }
+  return null;
 }
 
-/** Seeded RSVPs, keyed by rkey. Counts plus CONFIRMED guests, as production. */
+function findAccountByDid(did) {
+  const fromAccounts = ACCOUNTS.find((a) => a.did === did);
+  if (fromAccounts) return fromAccounts;
+  const m = members.get(did);
+  if (m) return { did: m.did, handle: m.handle };
+  return null;
+}
+
+const CONTACT_EMAILS = new Map();
+function emailForDid(did) {
+  if (CONTACT_EMAILS.has(did)) return CONTACT_EMAILS.get(did);
+  return ACCOUNTS.find((a) => a.did === did && a.email)?.email ?? null;
+}
+
+const expiredDids = new Set();
+const sawCookies = [];
+
+// ------------------------------------------------------------ OAuth 2.1 state
+
+const MOCK_DPOP_NONCE = "mock-dpop-nonce-1";
+const parStore = new Map(); // request_uri -> { client_id, redirect_uri, state, code_challenge, scope, login_hint, prompt }
+const codeStore = new Map(); // code -> { did, handle, client_id, redirect_uri, code_challenge, scope }
+const accessTokens = new Map(); // access_token -> { did, handle, scope, refreshToken }
+const refreshTokens = new Map(); // refresh_token -> { did, handle, scope, accessToken }
+let seq = 0;
+
+function decodeJwtPayload(jwt) {
+  try {
+    const parts = String(jwt ?? "").split(".");
+    if (parts.length !== 3) return null;
+    return JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function pkceS256(verifier) {
+  return crypto.createHash("sha256").update(verifier).digest("base64url");
+}
+
+function dpopSession(req) {
+  const auth = req.headers.authorization ?? "";
+  if (!auth.startsWith("DPoP ")) return null;
+  const token = auth.slice(5).trim();
+  const dpop = req.headers.dpop;
+  if (!token || !dpop) return null;
+  const sess = accessTokens.get(token);
+  if (!sess) return null;
+  if (expiredDids.has(sess.did)) return null;
+  return sess;
+}
+
+function bearer(req) {
+  const header = req.headers.authorization ?? "";
+  return header.startsWith("Bearer ") ? header.slice(7).trim() : null;
+}
+
+const SCOPE_ERROR = {
+  error: "NotAuthorized",
+  message: "this token is not authorized for this method (scope check)",
+};
+
+const MOCK_NOW = process.env.MOCK_NOW ? Date.parse(process.env.MOCK_NOW) : NaN;
+if (process.env.MOCK_NOW && Number.isNaN(MOCK_NOW)) throw new Error(`MOCK_NOW is not an ISO instant: ${process.env.MOCK_NOW}`);
+const mockNow = () => (Number.isNaN(MOCK_NOW) ? Date.now() : MOCK_NOW);
+
+// ------------------------------------------------------------ seeded calendar
+
 const attendance = new Map();
 function seedAttendance(rkey) {
   attendance.set(rkey, {
@@ -120,32 +186,12 @@ function seedAttendance(rkey) {
   });
 }
 
-function bearer(req) {
-  const header = req.headers.authorization ?? "";
-  return header.startsWith("Bearer ") ? header.slice(7).trim() : null;
-}
-
-/** Production's exact refusal for an out-of-scope method on a valid token. */
-const SCOPE_ERROR = {
-  error: "NotAuthorized",
-  message: "this token is not authorized for this method (scope check)",
-};
-
-/**
- * The instant the seeded events and posts are placed around ("a week out", "just ended").
- * MOCK_NOW anchors it for a lane whose browser and Worker are pinned to a festival day
- * (E2E_LISTING_NOW), so what the lane sees doesn't depend on the day CI runs. Unset: the real clock.
- */
-const MOCK_NOW = process.env.MOCK_NOW ? Date.parse(process.env.MOCK_NOW) : NaN;
-if (process.env.MOCK_NOW && Number.isNaN(MOCK_NOW)) throw new Error(`MOCK_NOW is not an ISO instant: ${process.env.MOCK_NOW}`);
-const mockNow = () => (Number.isNaN(MOCK_NOW) ? Date.now() : MOCK_NOW);
-
-/** The mock calendar: starts with one scene-authored future event. */
 const events = new Map();
 function seedEvent() {
   const startsAt = new Date(mockNow() + 7 * 24 * 3600 * 1000).toISOString();
   events.set("ev-seed1", {
     uri: `at://${SCENE_DID}/community.lexicon.calendar.event/ev-seed1`,
+    cid: "bafymockevseed1",
     value: {
       name: "Seed Gathering",
       description: "The event that was already on the calendar.",
@@ -168,6 +214,7 @@ function seedEvent() {
   const wasAt = new Date(mockNow() - 21 * 24 * 3600 * 1000).toISOString();
   events.set("ev-seed0", {
     uri: `at://${SCENE_DID}/community.lexicon.calendar.event/ev-seed0`,
+    cid: "bafymockevseed0",
     value: {
       name: "Last Month's Potluck",
       description: "Already happened — the admin list keeps it, /api/events drops it.",
@@ -191,46 +238,26 @@ function seedEvent() {
 }
 seedEvent();
 
-/**
- * Who a `__Host-rs_session` cookie names. Any value is the default mock user
- * (sess-1, mock-member, ...); these name the other people the members-area
- * lanes need: a fellow member, a steward-authored session, and a signed-in
- * person who is NOT on the collective's roster.
- */
-const SESSION_PEOPLE = {
-  "mock-peer": { did: PEER_DID, handle: PEER_HANDLE },
-  "mock-steward": { did: STEWARD_DID, handle: "claudeji.scenius.social" },
-  "mock-outsider": { did: OUTSIDER_DID, handle: OUTSIDER_HANDLE },
-  // Rosa: on the roster, and with only a PUBLIC profile (the publicFallback case).
-  "mock-builder": { did: "did:plc:mockbuilder", handle: "rosa.mock.test" },
-};
-function sessionPerson(req) {
-  const value = sessionToken(req);
-  if (value === null || expiredSessions.has(value)) return null;
-  return PERSONAS[value] ?? SESSION_PEOPLE[value] ?? { did: USER_DID, handle: USER_HANDLE };
-}
-
-function hasCookie(req, name) {
-  return (req.headers.cookie ?? "").split(";").some((p) => p.trim().startsWith(`${name}=`));
-}
-
 function json(res, status, data, extraHeaders = []) {
   res.writeHead(status, [["content-type", "application/json"], ...extraHeaders]);
   res.end(JSON.stringify(data));
 }
 
-function readBody(req) {
+function readRawBody(req) {
   return new Promise((resolve) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
-    req.on("end", () => {
-      try {
-        resolve(raw ? JSON.parse(raw) : {});
-      } catch {
-        resolve({});
-      }
-    });
+    req.on("end", () => resolve(raw));
   });
+}
+
+async function readBody(req) {
+  const raw = await readRawBody(req);
+  try {
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
 }
 
 function recordFromInput(rkey, input) {
@@ -238,6 +265,7 @@ function recordFromInput(rkey, input) {
     input.placeName || input.street || input.locality || input.region || input.postalCode;
   return {
     uri: `at://${input.authority ?? USER_DID}/community.lexicon.calendar.event/${rkey}`,
+    cid: `bafymock${rkey}`,
     value: {
       name: input.name,
       description: input.description,
@@ -262,36 +290,52 @@ function recordFromInput(rkey, input) {
   };
 }
 
-/** Methods the SERVICE TOKEN is refused on upstream — reads must stay anonymous. */
 const ANON_ONLY = new Set([
   "social.scenius.getEvents",
   "social.scenius.getEvent",
   "social.scenius.getEventAttendance",
 ]);
 
-/**
- * The signed-in mock user's own RSVPs, keyed by rkey → seat state. Read back
- * as getEventAttendance.mySeat (auth-only upstream: anonymous ⇒ null).
- */
-const mySeats = new Map(); // `${did}|${rkey}` → seat state, one entry per signed-in person
-const seatKey = (req, rkey) => `${sessionPerson(req)?.did ?? ""}|${rkey}`;
-/** Confirmed guests: the seeded ones plus every signed-in person holding a confirmed seat. */
+/** RSVP records per user DID (rkey -> full ATProto record), plus synced seat state. */
+const mySeats = new Map(); // `${did}|${eventRkey}` -> "confirmed" | "requested"
+const userRsvps = new Map(); // did -> Map(rsvpRkey -> { uri, cid, value })
+
 function guestsFor(rkey, seeded) {
   const out = [...seeded];
   for (const [key, state] of mySeats) {
     const [did, seatRkey] = key.split("|");
-    if (seatRkey === rkey && state === "confirmed") out.push({ did, handle: [...members.values()].find((m) => m.did === did)?.handle ?? null });
+    if (seatRkey === rkey && state === "confirmed") {
+      out.push({ did, handle: members.get(did)?.handle ?? findAccountByDid(did)?.handle ?? null });
+    }
   }
   return out;
 }
 
+function listUserRsvpRecords(did) {
+  const explicit = userRsvps.get(did) ?? new Map();
+  const out = [...explicit.values()];
+  const coveredUris = new Set(out.map((r) => r.value?.subject?.uri));
+  for (const [key, state] of mySeats) {
+    const [seatDid, eventRkey] = key.split("|");
+    if (seatDid !== did || state !== "confirmed") continue;
+    const eventUri = `at://${SCENE_DID}/community.lexicon.calendar.event/${eventRkey}`;
+    if (coveredUris.has(eventUri)) continue;
+    out.push({
+      uri: `at://${did}/community.lexicon.calendar.rsvp/seed-${eventRkey}`,
+      cid: `bafyseedrsvp${eventRkey}`,
+      value: {
+        $type: "community.lexicon.calendar.rsvp",
+        subject: { uri: eventUri, cid: events.get(eventRkey)?.cid ?? `bafymock${eventRkey}` },
+        status: "community.lexicon.calendar.rsvp#going",
+        createdAt: "2026-10-01T00:00:00.000Z",
+      },
+    });
+  }
+  return out;
+}
 
 // ------------------------------------------------------- members area (circle)
-// regenOS main #167: member-owned circle posts. Mirrors the contract the Worker
-// relies on — every method needs a session; reads answer a non-member an EMPTY
-// page (never an error); lists run in ascending record-URI order with an
-// exclusive cursor; unknown record fields are refused; a delete only ever
-// touches the caller's own post.
+
 const POST_COLLECTION = "coop.lexicon.post";
 const POST_FIELDS = new Set(["text", "facets", "title", "subject", "reply", "tags", "langs", "createdAt"]);
 const circlePosts = new Map();
@@ -317,9 +361,6 @@ function seedCircle() {
 }
 seedCircle();
 
-// Profiles. A contextual (COhere) profile replaces the whole record; a member
-// with none shows their PUBLIC `self` profile as `publicFallback`. The mock's
-// default user starts with neither, so the editor's empty state is reachable.
 const PROFILE_FIELDS = new Set(["displayName", "bio", "avatar", "links", "createdAt"]);
 const circleProfiles = new Map();
 const publicProfiles = new Map([
@@ -334,7 +375,6 @@ function seedProfiles() {
 }
 seedProfiles();
 
-// MOCK_RICH_SEED=1 — a fuller roster for visual QA (never set by the e2e lanes).
 if (process.env.MOCK_RICH_SEED === "1") {
   const people = [
     ["did:plc:mockmara", "mara.mock.test", "Mara Okonkwo", "Mycologist and tea person. Ask me about the oyster logs behind the library.", "https://example.org/mara"],
@@ -345,6 +385,7 @@ if (process.env.MOCK_RICH_SEED === "1") {
   ];
   for (const [did, handle, name, bio, link] of people) {
     members.set(did, { did, handle, kind: "person", name, role: "member" });
+    ACCOUNTS.push({ did, handle });
     circleProfiles.set(did, {
       uri: `at://${did}/coop.lexicon.profile/${SCENE_DID}`, cid: `bafyprofile${handle}`, author: did,
       spaceUri: `at://${did}/coop.lexicon.space.circle/${SCENE_DID}`, profileSource: "contextual",
@@ -356,6 +397,7 @@ if (process.env.MOCK_RICH_SEED === "1") {
     const rkey = `ev-rich${days}`;
     events.set(rkey, {
       uri: `at://${SCENE_DID}/community.lexicon.calendar.event/${rkey}`,
+      cid: `bafymock${rkey}`,
       value: { name, description, createdAt: new Date().toISOString(), startsAt, mode: "community.lexicon.calendar.event#inperson",
         locations: [{ $type: "community.lexicon.location.address", name: place, locality: "Boulder", region: "CO", country: "US" }] },
     });
@@ -375,16 +417,12 @@ if (process.env.MOCK_RICH_SEED === "1") {
   seedPost(STEWARD_DID, "Welcome, everyone. Be kind, stay curious, and tell us if a post doesn't feel right. Use Report on any post.", { title: "Welcome to the Board", tags: ["welcome"], langs: ["en"] }, 60 * 40);
 }
 
-// MOCK_NOTIFY=1 — what the notifications/harvest lane needs (never set by the older lanes):
-//  * two events that just ended (90 minutes ago, and yesterday) the default user and Pia both
-//    RSVP'd to, so the harvest composer, the Today card and the invitation have something to be about;
-//  * Pia has a verified contact email (getMyContactPref); the default user has none.
-const CONTACT_EMAILS = new Map();
 if (process.env.MOCK_NOTIFY === "1") {
   const ended = (rkey, name, hoursAgo, lengthH, place, description) => {
     const endsAt = new Date(mockNow() - hoursAgo * 3600_000);
     events.set(rkey, {
       uri: `at://${SCENE_DID}/community.lexicon.calendar.event/${rkey}`,
+      cid: `bafymock${rkey}`,
       value: { name, description, createdAt: new Date(endsAt.getTime() - 7 * 86_400_000).toISOString(),
         startsAt: new Date(endsAt.getTime() - lengthH * 3600_000).toISOString(), endsAt: endsAt.toISOString(),
         mode: "community.lexicon.calendar.event#inperson",
@@ -397,32 +435,22 @@ if (process.env.MOCK_NOTIFY === "1") {
   ended("ev-ended1", "Honoring Water | with Angelique", 1.5, 1.25, "Boulder Creek Path", "A slow walk to our local waters.");
   ended("ev-ended2", "Soup Night at the Barn", 20, 2, "The Old Barn", "Bring a bowl.");
   CONTACT_EMAILS.set(PEER_DID, "pia@example.test");
-  // A builder who registered for 2026 (the e2e inserts the registration): the email-by-default screens.
   CONTACT_EMAILS.set("did:plc:mockbuilder", "bea@example.test");
 }
 
-// MOCK_GUIDE=1 — the screenshots for the "how to use the app" guide (scripts/guide-capture.sh; never
-// set by a test lane). Neutral names instead of "Mock", and, from MOCK_GUIDE_EVENTS (a JSON file of
-// /api/events rows), the public calendar in place of the made-up events. Pia, the member the guide
-// signs in as, holds seats on GUIDE_SEATS; the other members get sessions `guide-<first name>`.
 if (process.env.MOCK_GUIDE === "1") {
   const RENAME = { "Pia Mock": "Pia Hansen", "Rosa Mock": "Rosa Delgado", "Sam Mock": "Sam Whitaker", "Mel Mock": "Mel Ortiz" };
   const handle = (h) => (h && h.endsWith(".mock.test") ? h.replace(/\.mock\.test$/, ".example.org") : h);
   members.get(STEWARD_DID).name = "Jo Bennett";
   members.get(STEWARD_DID).handle = "jo.example.org";
   for (const m of members.values()) { m.handle = handle(m.handle); if (RENAME[m.name]) m.name = RENAME[m.name]; }
-  for (const p of [...Object.values(PERSONAS), ...Object.values(SESSION_PEOPLE)]) p.handle = handle(p.handle);
-  SESSION_PEOPLE["mock-steward"].handle = "jo.example.org";
+  for (const a of ACCOUNTS) a.handle = handle(a.handle);
   for (const p of [...circleProfiles.values()].map((r) => r.record).concat([...publicProfiles.values()])) {
     if (RENAME[p.displayName]) p.displayName = RENAME[p.displayName];
   }
-  for (const m of members.values()) {
-    const first = m.name?.split(" ")[0]?.toLowerCase();
-    if (first) SESSION_PEOPLE[`guide-${first}`] = { did: m.did, handle: m.handle };
-  }
   CONTACT_EMAILS.set(PEER_DID, "pia@example.org");
   CONTACT_EMAILS.set("did:plc:mockbuilder", "rosa@example.org");
-  for (const [rkey, seats] of attendance) seats.guests = (seats.guests ?? []).map((g) => ({ ...g, handle: handle(g.handle) }));
+  for (const [, seats] of attendance) seats.guests = (seats.guests ?? []).map((g) => ({ ...g, handle: handle(g.handle) }));
   if (process.env.MOCK_GUIDE_EVENTS) {
     const rows = JSON.parse(readFileSync(process.env.MOCK_GUIDE_EVENTS, "utf8"));
     events.clear();
@@ -432,12 +460,12 @@ if (process.env.MOCK_GUIDE === "1") {
       const l = e.location ?? {};
       events.set(e.rkey, {
         uri: `at://${SCENE_DID}/community.lexicon.calendar.event/${e.rkey}`,
+        cid: `bafymock${e.rkey}`,
         value: { name: e.name, description: e.description ?? undefined, createdAt: "2026-10-01T00:00:00.000Z", startsAt: e.startsAt, endsAt: e.endsAt ?? undefined,
           mode: "community.lexicon.calendar.event#inperson",
           locations: l.name || l.street ? [{ $type: "community.lexicon.location.address", name: l.name, street: l.street, locality: l.locality, region: l.region, postalCode: l.postalCode, country: "US" }] : [] },
       });
       attendance.set(e.rkey, { confirmed: 0, waitlisted: 0, requested: 0, maxAttendees: null, attendance: "open", guests: [] });
-      // A few people going to everything, so the cards and rosters look lived in.
       for (const did of crowd.slice(0, 1 + (i % crowd.length))) mySeats.set(`${did}|${e.rkey}`, "confirmed");
     });
     for (const rkey of (process.env.GUIDE_SEATS ?? "").split(",").filter(Boolean)) mySeats.set(`${PEER_DID}|${rkey}`, "confirmed");
@@ -445,12 +473,6 @@ if (process.env.MOCK_GUIDE === "1") {
   }
 }
 
-// MOCK_PAST_FESTIVAL=nothing-upcoming|upcoming — the calendar after the festival (scripts/past-calendar-e2e.sh).
-// Like production since Oct 25: getEvents and getEvent no longer serve an ended event, and the
-// records live on in the collective's repo, read through com.atproto.repo.* on this same port
-// (REGENOS_PDS_URL). The repo also holds what the Worker must keep off the calendar: two TEST
-// records, a cancelled event, and a future record the appview doesn't list. Pages come five at a
-// time, with a cursor even on the last page that has records, as the real PDS does.
 const REPO_RECORDS = new Map();
 if (process.env.MOCK_PAST_FESTIVAL) {
   events.delete("ev-seed0");
@@ -485,7 +507,7 @@ if (process.env.MOCK_PAST_FESTIVAL) {
 }
 
 function circleSubject(req, res, url) {
-  const person = sessionPerson(req);
+  const person = dpopSession(req);
   if (!person) {
     json(res, 401, { error: "AuthRequired", message: "sign in first" });
     return null;
@@ -505,53 +527,257 @@ function pageOf(records, url) {
   return { records: slice, ...(sorted.length > limit ? { cursor: slice[slice.length - 1].uri } : {}) };
 }
 
-/** What `person` may read: their own posts, plus those of current members — and only if they are a member. */
 function readableCirclePosts(person) {
   if (!members.has(person.did)) return [];
   return [...circlePosts.values()].filter((p) => p.author === person.did || members.has(p.author));
 }
 
-/** What the last proposeInvite carried, for the e2e script to inspect. */
 let lastInvite = null;
 
+function escapeHtml(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
+  const url = new URL(req.url, BASE);
+  if (req.headers.cookie) sawCookies.push(req.headers.cookie);
+
+  // ------------------------------------------------ OAuth 2.1 + PLC endpoints
+
+  if (url.pathname === "/.well-known/oauth-protected-resource" && req.method === "GET") {
+    return json(res, 200, { resource: BASE, authorization_servers: [BASE] });
+  }
+
+  if (url.pathname === "/.well-known/oauth-authorization-server" && req.method === "GET") {
+    return json(res, 200, {
+      issuer: BASE,
+      authorization_endpoint: `${BASE}/oauth/authorize`,
+      token_endpoint: `${BASE}/oauth/token`,
+      pushed_authorization_request_endpoint: `${BASE}/oauth/par`,
+      revocation_endpoint: `${BASE}/oauth/revoke`,
+      require_pushed_authorization_requests: true,
+      response_types_supported: ["code"],
+      grant_types_supported: ["authorization_code", "refresh_token"],
+      code_challenge_methods_supported: ["S256"],
+      token_endpoint_auth_methods_supported: ["none", "private_key_jwt"],
+      dpop_signing_alg_values_supported: ["ES256"],
+      scopes_supported: ["atproto", "transition:email", "transition:generic"],
+      prompt_values_supported: ["none", "login", "consent", "select_account", "create"],
+    });
+  }
+
+  if (url.pathname.startsWith("/plc/") && req.method === "GET") {
+    const did = decodeURIComponent(url.pathname.slice("/plc/".length));
+    const acct = findAccountByDid(did);
+    if (!acct) return json(res, 404, { error: "NotFound" });
+    return json(res, 200, {
+      id: acct.did,
+      alsoKnownAs: acct.handle ? [`at://${acct.handle}`] : [],
+      service: [{ id: "#atproto_pds", type: "AtprotoPersonalDataServer", serviceEndpoint: BASE }],
+    });
+  }
+
+  if (url.pathname === "/oauth/par" && req.method === "POST") {
+    const dpopPayload = decodeJwtPayload(req.headers.dpop);
+    if (!dpopPayload || dpopPayload.htm !== "POST") {
+      return json(res, 400, { error: "invalid_dpop_proof" });
+    }
+    if (dpopPayload.nonce !== MOCK_DPOP_NONCE) {
+      return json(res, 400, { error: "use_dpop_nonce" }, [["dpop-nonce", MOCK_DPOP_NONCE]]);
+    }
+    const form = new URLSearchParams(await readRawBody(req));
+    const client_id = form.get("client_id") ?? "";
+    const redirect_uri = form.get("redirect_uri") ?? "";
+    const state = form.get("state") ?? "";
+    const code_challenge = form.get("code_challenge") ?? "";
+    const scope = form.get("scope") ?? "atproto";
+    const login_hint = form.get("login_hint") ?? "";
+    const prompt = form.get("prompt") ?? "";
+    if (!client_id || !redirect_uri || !state || !code_challenge) {
+      return json(res, 400, { error: "invalid_request" });
+    }
+    const request_uri = `urn:ietf:params:oauth:request_uri:mock-${++seq}`;
+    parStore.set(request_uri, { client_id, redirect_uri, state, code_challenge, scope, login_hint, prompt });
+    return json(res, 201, { request_uri, expires_in: 60 }, [["dpop-nonce", MOCK_DPOP_NONCE]]);
+  }
+
+  if (url.pathname === "/oauth/authorize" && req.method === "GET") {
+    const requestUri = url.searchParams.get("request_uri") ?? "";
+    const par = parStore.get(requestUri);
+    if (!par) return json(res, 400, { error: "invalid_request", message: "unknown request_uri" });
+
+    if (url.searchParams.get("cancel") === "1") {
+      parStore.delete(requestUri);
+      const cb = new URL(par.redirect_uri);
+      cb.searchParams.set("error", "access_denied");
+      cb.searchParams.set("state", par.state);
+      cb.searchParams.set("iss", BASE);
+      res.writeHead(302, { Location: cb.toString() });
+      return res.end();
+    }
+
+    const chosenHint = url.searchParams.get("persona") || par.login_hint;
+    const acct = findAccountByHint(chosenHint);
+    if (acct) {
+      parStore.delete(requestUri);
+      const code = `mock-code-${++seq}`;
+      codeStore.set(code, {
+        did: acct.did,
+        handle: acct.handle,
+        client_id: par.client_id,
+        redirect_uri: par.redirect_uri,
+        code_challenge: par.code_challenge,
+        scope: par.scope,
+      });
+      const cb = new URL(par.redirect_uri);
+      cb.searchParams.set("code", code);
+      cb.searchParams.set("state", par.state);
+      cb.searchParams.set("iss", BASE);
+      res.writeHead(302, { Location: cb.toString() });
+      return res.end();
+    }
+
+    const links = ACCOUNTS.filter((a, i, arr) => arr.findIndex((x) => x.handle === a.handle) === i)
+      .map((a) => {
+        const href = `/oauth/authorize?client_id=${encodeURIComponent(par.client_id)}&request_uri=${encodeURIComponent(requestUri)}&persona=${encodeURIComponent(a.handle)}`;
+        return `<li><a href="${href}" data-persona="${escapeHtml(a.handle)}">${escapeHtml(a.handle)}</a></li>`;
+      })
+      .join("");
+    const cancelHref = `/oauth/authorize?client_id=${encodeURIComponent(par.client_id)}&request_uri=${encodeURIComponent(requestUri)}&cancel=1`;
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    return res.end(
+      `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Mock Techne Sign-in</title></head>
+<body data-prompt="${escapeHtml(par.prompt || "login")}">
+  <h1>${par.prompt === "create" ? "Create a Techne account" : "Sign in to Techne"}</h1>
+  <p data-testid="mock-prompt">${escapeHtml(par.prompt || "login")}</p>
+  <ul>${links}</ul>
+  <p><a href="${cancelHref}" data-testid="mock-cancel">Cancel</a></p>
+</body></html>`,
+    );
+  }
+
+  if (url.pathname === "/oauth/token" && req.method === "POST") {
+    const dpopPayload = decodeJwtPayload(req.headers.dpop);
+    if (!dpopPayload || dpopPayload.htm !== "POST") {
+      return json(res, 400, { error: "invalid_dpop_proof" });
+    }
+    const form = new URLSearchParams(await readRawBody(req));
+    const grantType = form.get("grant_type");
+    if (grantType === "authorization_code") {
+      const code = form.get("code") ?? "";
+      const verifier = form.get("code_verifier") ?? "";
+      const redirectUri = form.get("redirect_uri") ?? "";
+      const clientId = form.get("client_id") ?? "";
+      const entry = codeStore.get(code);
+      codeStore.delete(code);
+      if (!entry || entry.redirect_uri !== redirectUri || entry.client_id !== clientId) {
+        return json(res, 400, { error: "invalid_grant" });
+      }
+      if (!verifier || pkceS256(verifier) !== entry.code_challenge) {
+        return json(res, 400, { error: "invalid_grant", error_description: "PKCE mismatch" });
+      }
+      const accessToken = `mock-at-${++seq}`;
+      const refreshToken = `mock-rt-${++seq}`;
+      accessTokens.set(accessToken, { did: entry.did, handle: entry.handle, scope: entry.scope, refreshToken });
+      refreshTokens.set(refreshToken, { did: entry.did, handle: entry.handle, scope: entry.scope, accessToken });
+      return json(
+        res,
+        200,
+        {
+          access_token: accessToken,
+          refresh_token: refreshToken,
+          token_type: "DPoP",
+          sub: entry.did,
+          scope: entry.scope,
+          expires_in: 3600,
+        },
+        [["dpop-nonce", MOCK_DPOP_NONCE]],
+      );
+    }
+    if (grantType === "refresh_token") {
+      const rt = form.get("refresh_token") ?? "";
+      const entry = refreshTokens.get(rt);
+      if (!entry || expiredDids.has(entry.did)) {
+        return json(res, 400, { error: "invalid_grant" });
+      }
+      refreshTokens.delete(rt);
+      accessTokens.delete(entry.accessToken);
+      const accessToken = `mock-at-${++seq}`;
+      const refreshToken = `mock-rt-${++seq}`;
+      accessTokens.set(accessToken, { did: entry.did, handle: entry.handle, scope: entry.scope, refreshToken });
+      refreshTokens.set(refreshToken, { did: entry.did, handle: entry.handle, scope: entry.scope, accessToken });
+      return json(
+        res,
+        200,
+        {
+          access_token: accessToken,
+          refresh_token: refreshToken,
+          token_type: "DPoP",
+          sub: entry.did,
+          scope: entry.scope,
+          expires_in: 3600,
+        },
+        [["dpop-nonce", MOCK_DPOP_NONCE]],
+      );
+    }
+    return json(res, 400, { error: "unsupported_grant_type" });
+  }
+
+  if (url.pathname === "/oauth/revoke" && req.method === "POST") {
+    const form = new URLSearchParams(await readRawBody(req));
+    const tok = form.get("token") ?? "";
+    const rt = refreshTokens.get(tok);
+    if (rt) {
+      refreshTokens.delete(tok);
+      accessTokens.delete(rt.accessToken);
+    }
+    const at = accessTokens.get(tok);
+    if (at) {
+      accessTokens.delete(tok);
+      refreshTokens.delete(at.refreshToken);
+    }
+    return json(res, 200, {});
+  }
+
+  // ------------------------------------------------ XRPC + peepholes
+
   const nsid = url.pathname.replace(/^\/xrpc\//, "");
-  const signedIn = hasCookie(req, SESSION_COOKIE);
-  const pending = hasCookie(req, PENDING_COOKIE);
   const token = bearer(req);
-  // A bearer that isn't the service token is refused exactly the way
-  // production refuses one that lacks the scope.
   if (token !== null && token !== SERVICE_TOKEN) {
     return json(res, 403, SCOPE_ERROR);
   }
-  // ...and these two REFUSE the service token even when it is valid, which is
-  // how production behaves. The Worker must read them anonymously.
   if (token === SERVICE_TOKEN && ANON_ONLY.has(nsid)) {
     return json(res, 403, SCOPE_ERROR);
   }
   const asService = token === SERVICE_TOKEN;
-  if (req.headers.cookie) sawCookies.push(req.headers.cookie);
-  console.log(`${req.method} ${url.pathname}${url.search} signedIn=${signedIn} pending=${pending}`);
-
-  // The scene's public feed, as the web app serves it (raw colons in the DID, CRLF lines),
-  // with a "TEST" event the Worker's /calendar.ics must drop.
-  if (url.pathname === `/scenes/${SCENE_DID}/calendar.ics`) {
-    const stamp = (iso) => iso.replace(/[-:]/g, "").replace(/\.\d{3}/, "");
-    const vevent = (uid, name, start) => [
-      "BEGIN:VEVENT", `UID:${SCENE_DID}/${uid}@mock`, `DTSTAMP:${stamp(new Date().toISOString())}`,
-      `DTSTART:${stamp(start)}`, `SUMMARY:${name}`, "LOCATION:Boulder\\, CO", "END:VEVENT",
-    ];
-    const rows = [...events.entries()].flatMap(([rkey, e]) => vevent(rkey, e.value?.name ?? "Event", e.value?.startsAt ?? new Date().toISOString()));
-    const body = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//mock//calendar//EN", "X-WR-CALNAME:COhere Boulder",
-      ...vevent("test-1", "TEST", new Date().toISOString()), ...rows, "END:VCALENDAR", ""].join("\r\n");
-    res.writeHead(200, { "content-type": "text/calendar; charset=utf-8" });
-    return res.end(body);
-  }
+  const user = dpopSession(req);
+  console.log(`${req.method} ${url.pathname}${url.search} user=${user?.handle ?? "-"} svc=${asService}`);
 
   switch (nsid) {
+    case "com.atproto.identity.resolveHandle": {
+      const handle = url.searchParams.get("handle") ?? "";
+      const acct = findAccountByHint(handle);
+      if (!acct) return json(res, 400, { error: "InvalidRequest", message: "Unable to resolve handle" });
+      return json(res, 200, { did: acct.did });
+    }
+
+    case "com.atproto.server.getSession": {
+      if (!user) return json(res, 401, { error: "ExpiredToken", message: "Authentication Required" });
+      const email = emailForDid(user.did);
+      return json(res, 200, {
+        did: user.did,
+        handle: user.handle,
+        ...(email ? { email, emailConfirmed: true } : {}),
+      });
+    }
+
     case "com.atproto.repo.listRecords": {
-      if (url.searchParams.get("repo") !== SCENE_DID) return json(res, 400, { error: "RepoNotFound" });
+      const repo = url.searchParams.get("repo") ?? "";
+      const collection = url.searchParams.get("collection") ?? "";
+      if (collection === "community.lexicon.calendar.rsvp") {
+        return json(res, 200, { records: listUserRsvpRecords(repo) });
+      }
+      if (repo !== SCENE_DID) return json(res, 400, { error: "RepoNotFound" });
       const rows = [...REPO_RECORDS.values()];
       const from = Number(url.searchParams.get("cursor") ?? 0);
       const page = rows.slice(from, from + 5);
@@ -564,35 +790,67 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, row);
     }
 
+    case "com.atproto.repo.putRecord": {
+      if (!user) return json(res, 401, { error: "AuthMissing", message: "Authentication Required" });
+      const input = await readBody(req);
+      if (input.repo !== user.did) return json(res, 403, { error: "Forbidden" });
+      const collection = String(input.collection ?? "");
+      const rkey = String(input.rkey ?? nextTid());
+      const record = input.record ?? {};
+      const uri = `at://${user.did}/${collection}/${rkey}`;
+      const cid = `bafyrsvp${rkey}`;
+      if (collection === "community.lexicon.calendar.rsvp") {
+        let map = userRsvps.get(user.did);
+        if (!map) { map = new Map(); userRsvps.set(user.did, map); }
+        map.set(rkey, { uri, cid, value: record });
+        const subjectUri = String(record?.subject?.uri ?? "");
+        const m = /\/community\.lexicon\.calendar\.event\/([^/]+)$/.exec(subjectUri);
+        if (m) {
+          const eventRkey = m[1];
+          const seats = attendance.get(eventRkey);
+          if (seats) {
+            const key = `${user.did}|${eventRkey}`;
+            const before = mySeats.get(key) ?? null;
+            const status = String(record?.status ?? "");
+            let nextState = "none";
+            if (status.endsWith("#going")) nextState = seats.attendance === "approval" ? "requested" : "confirmed";
+            if (before === "confirmed") seats.confirmed = Math.max(0, seats.confirmed - 1);
+            if (before === "requested") seats.requested = Math.max(0, seats.requested - 1);
+            if (nextState === "confirmed") seats.confirmed += 1;
+            if (nextState === "requested") seats.requested += 1;
+            if (nextState === "none") mySeats.delete(key);
+            else mySeats.set(key, nextState);
+          }
+        }
+      }
+      return json(res, 200, { uri, cid });
+    }
+
+    case "pub.techne.draft.sync.indexRecord": {
+      return json(res, 200, { ok: true });
+    }
+
     case "social.scenius.getEvents": {
       const rows = [...events.values()].map((e) => ({ ...e, hostName: "COhere Boulder" }));
       return json(res, 200, { scene: SCENE_DID, events: rows });
     }
 
-    // Anonymous single-event read, as the public detail page and the Worker's
-    // per-event link previews (worker/src/seo.ts) use it.
     case "social.scenius.getEvent": {
       const m = /\/community\.lexicon\.calendar\.event\/(.+)$/.exec(url.searchParams.get("uri") ?? "");
       const row = m ? events.get(m[1]) : undefined;
       if (!row) return json(res, 404, { error: "NotFound", message: "no such event" });
-      return json(res, 200, { ...row, visibility: "public", hostName: "COhere Boulder" });
+      return json(res, 200, { ...row, cid: row.cid ?? `bafymock${m[1]}`, visibility: "public", hostName: "COhere Boulder" });
     }
 
     case "social.scenius.getEventAttendance": {
       const rkey = url.searchParams.get("eventRkey") ?? "";
       const seats = attendance.get(rkey);
       if (!seats) return json(res, 404, { error: "NotFound", message: "no such event" });
-      return json(res, 200, { ...seats, guests: guestsFor(rkey, seats.guests ?? []), mySeat: signedIn ? (mySeats.get(seatKey(req, rkey)) ?? null) : null });
+      return json(res, 200, { ...seats, guests: guestsFor(rkey, seats.guests ?? []), mySeat: null });
     }
 
     case "social.scenius.getSceneMembers": {
-      // Anonymous callers get the roster without the viewer flag; a bearer
-      // call also learns whether the caller is a steward.
-      const viewerMembers = req.headers.cookie?.includes(`${SESSION_COOKIE}=mock-member`)
-        ? [...members.values()].map((m) => m.did === USER_DID ? { ...m, role: "member" } : m)
-        : [...members.values()];
-      // MOCK_ROSTER_PAGE_SIZE=n pages the roster n at a time with an opaque
-      // `cursor`, as a real AppView might; unset, one page holds everyone.
+      const viewerMembers = [...members.values()];
       const pageSize = Number(process.env.MOCK_ROSTER_PAGE_SIZE) || 0;
       if (pageSize > 0) {
         const start = Number(url.searchParams.get("cursor") ?? 0) || 0;
@@ -600,10 +858,7 @@ const server = http.createServer(async (req, res) => {
         const next = start + pageSize < viewerMembers.length ? String(start + pageSize) : undefined;
         return json(res, 200, { members: slice, steward: asService, ...(next ? { cursor: next } : {}) });
       }
-      return json(res, 200, {
-        members: viewerMembers,
-        steward: asService,
-      });
+      return json(res, 200, { members: viewerMembers, steward: asService });
     }
 
     case "social.scenius.setMembership": {
@@ -611,13 +866,11 @@ const server = http.createServer(async (req, res) => {
       const input = await readBody(req);
       const existing = members.get(input.member);
       if (!existing && process.env.MOCK_SETMEMBERSHIP_ADDS === "1" && typeof input.member === "string") {
-        const known = Object.values(PERSONAS).find((p) => p.did === input.member);
+        const known = findAccountByDid(input.member);
         members.set(input.member, { did: input.member, handle: known?.handle ?? null, kind: "person", name: null, role: input.role });
         return json(res, 200, { ok: true, role: input.role });
       }
-      if (!existing) {
-        return json(res, 404, { error: "NotFound", message: "that person is not a member" });
-      }
+      if (!existing) return json(res, 404, { error: "NotFound", message: "that person is not a member" });
       members.set(input.member, { ...existing, role: input.role });
       return json(res, 200, { ok: true, role: input.role });
     }
@@ -625,9 +878,7 @@ const server = http.createServer(async (req, res) => {
     case "social.scenius.revokeMembership": {
       if (!asService) return json(res, 401, { error: "AuthRequired", message: "sign in first" });
       const input = await readBody(req);
-      if (!members.has(input.member)) {
-        return json(res, 404, { error: "NotFound", message: "that person is not a member" });
-      }
+      if (!members.has(input.member)) return json(res, 404, { error: "NotFound", message: "that person is not a member" });
       members.delete(input.member);
       return json(res, 200, { ok: true });
     }
@@ -639,14 +890,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 400, { error: "InvalidRequest", message: "an invite needs an email address" });
       }
       lastInvite = { email: input.inviteeEmail, confersRole: input.confersRole, origin: input.origin };
-      // The raw redemption token, exactly as production answers. The Worker
-      // must swallow it — scripts/admin-events-e2e.mjs asserts it never
-      // reaches the browser.
-      return json(res, 200, {
-        status: "sent",
-        placeholderId: "x",
-        token: "mock-invite-token",
-      });
+      return json(res, 200, { status: "sent", placeholderId: "x", token: "mock-invite-token" });
     }
 
     case "social.scenius.listCirclePosts": {
@@ -676,7 +920,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     case "social.scenius.createCirclePost": {
-      const person = sessionPerson(req);
+      const person = dpopSession(req);
       if (!person || asService) return json(res, 401, { error: "AuthRequired", message: "sign in first" });
       const input = await readBody(req);
       if (input.collective !== SCENE_DID) return json(res, 400, { error: "InvalidRequest", message: "collective is not a known circle" });
@@ -686,7 +930,7 @@ const server = http.createServer(async (req, res) => {
       if (unknown) return json(res, 400, { error: "InvalidRequest", message: `unknown field ${unknown}` });
       if (typeof post.text !== "string" || !post.text.trim()) return json(res, 400, { error: "InvalidRequest", message: "text must not be empty" });
       if (Array.from(post.text).length > 20000) return json(res, 400, { error: "InvalidRequest", message: "text is too long" });
-      if (post.reply && !circlePosts.has(post.reply.root?.uri) ) {
+      if (post.reply && !circlePosts.has(post.reply.root?.uri)) {
         return json(res, 400, { error: "InvalidRequest", message: "reply root must be a readable post in this collective" });
       }
       if (post.reply && circlePosts.get(post.reply.root.uri).record.reply) {
@@ -702,7 +946,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     case "social.scenius.deleteCirclePost": {
-      const person = sessionPerson(req);
+      const person = dpopSession(req);
       if (!person || asService) return json(res, 401, { error: "AuthRequired", message: "sign in first" });
       const input = await readBody(req);
       if (input.collective !== SCENE_DID) return json(res, 400, { error: "InvalidRequest", message: "collective is not a known circle" });
@@ -729,7 +973,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     case "social.scenius.putCircleProfile": {
-      const person = sessionPerson(req);
+      const person = dpopSession(req);
       if (!person || asService) return json(res, 401, { error: "AuthRequired", message: "sign in first" });
       const input = await readBody(req);
       if (input.collective !== SCENE_DID) return json(res, 400, { error: "InvalidRequest", message: "collective is not a known circle" });
@@ -750,132 +994,26 @@ const server = http.createServer(async (req, res) => {
     }
 
     case "social.scenius.deleteCircleProfile": {
-      const person = sessionPerson(req);
+      const person = dpopSession(req);
       if (!person || asService) return json(res, 401, { error: "AuthRequired", message: "sign in first" });
       const input = await readBody(req);
       if (input.collective !== SCENE_DID) return json(res, 400, { error: "InvalidRequest", message: "collective is not a known circle" });
       return json(res, 200, { deleted: circleProfiles.delete(person.did) });
     }
 
-    case "social.scenius.getMyContactPref": {
-      const who = sessionPerson(req);
-      const email = who?.email ?? CONTACT_EMAILS.get(who?.did);
-      return json(res, who ? 200 : 401, { channels: email ? [{ kind: "email", address: email, verified: true }] : [] });
-    }
-
-    case "social.scenius.getSession": {
-      const headers = [
-        ["x-mock-saw-origin", req.headers.origin ?? "(none)"],
-        ["x-mock-saw-sec-fetch-site", req.headers["sec-fetch-site"] ?? "(none)"],
-        // The cookie tripwire, outbound: whatever the proxy chose to forward.
-        // The site's own `cohere_session` (admin portal, Path=/) must NEVER
-        // appear here — a real AppView would be a third party.
-        ["x-mock-saw-cookie", req.headers.cookie ?? "(none)"],
-        // ...and inbound: a hostile upstream trying to plant a cookie on the
-        // calling origin. The proxy must drop anything that isn't `__Host-rs_`.
-        ["set-cookie", `cohere_session=mock-hijack; ${COOKIE_ATTRS}`],
-      ];
-      const who = sessionPerson(req);
-      if (who) return json(res, 200, { did: who.did, handle: who.handle, kind: "user" }, headers);
-      return json(res, 200, {}, headers);
-    }
-
-    case "social.scenius.beginSignup": {
-      const body = await readBody(req);
-      const returning = String(body.email ?? "").includes("returning");
-      return json(
-        res,
-        200,
-        { stage: "checkEmail", returningUser: returning },
-        [["set-cookie", `${PENDING_COOKIE}=pend-1; ${COOKIE_ATTRS}`]],
-      );
-    }
-
-    case "social.scenius.verifySignup": {
-      if (!pending) return json(res, 400, { error: "InvalidRequest", message: "no pending signup in progress" });
-      if (url.searchParams.get("token") !== "tok-good") {
-        return json(res, 400, { error: "InvalidRequest", message: "this sign-in link is invalid or already used" });
-      }
-      return json(res, 200, { stage: "chooseHandle" });
-    }
-
-    case "social.scenius.setSignupProfile": {
-      if (!pending) return json(res, 401, { error: "AuthRequired", message: "no pending signup in progress" });
-      const body = await readBody(req);
-      if (body.handle === "taken") {
-        return json(res, 409, { error: "HandleTaken", message: "taken was just taken — try taken2" });
-      }
-      return json(res, 200, { stage: "ready", handle: `${body.handle}.mock.test` });
-    }
-
-    case "social.scenius.createCustodialAccount": {
-      if (!pending) return json(res, 401, { error: "AuthRequired", message: "no pending signup in progress" });
-      // TWO Set-Cookie headers on purpose — the coalescing-proxy tripwire.
-      return json(res, 200, { handle: USER_HANDLE, did: USER_DID }, [
-        ["set-cookie", `${SESSION_COOKIE}=sess-1; ${COOKIE_ATTRS}`],
-        ["set-cookie", `${PENDING_COOKIE}=; ${COOKIE_ATTRS}; Max-Age=0`],
-      ]);
-    }
-
-    case "social.scenius.verifyEmail": {
-      // The RETURNING user's emailed link: a top-level navigation that must
-      // reach the browser as a 302 + cookie, straight through the proxy.
-      if (url.searchParams.get("token") !== "tok-return") {
-        return json(res, 400, { error: "InvalidRequest", message: "this sign-in link is invalid or already used" });
-      }
-      res.writeHead(302, [
-        ["location", "/"],
-        ["set-cookie", `${SESSION_COOKIE}=sess-1; ${COOKIE_ATTRS}`],
-      ]);
-      return res.end();
-    }
-
-    case "social.scenius.logout": {
-      return json(res, 200, { ok: true }, [
-        ["set-cookie", `${SESSION_COOKIE}=; ${COOKIE_ATTRS}; Max-Age=0`],
-      ]);
-    }
-
-    // A visitor's own RSVP (event.rs `rsvp`): user-only, never the service
-    // token. going → confirmed on an open event, requested on approval-only;
-    // notgoing withdraws. Mirrors production's seat derivation, not its cap.
-    case "social.scenius.rsvp": {
-      if (!signedIn || asService) return json(res, 401, { error: "AuthRequired", message: "sign in to RSVP" });
-      const input = await readBody(req);
-      const seats = attendance.get(input.eventRkey);
-      if (!seats) return json(res, 404, { error: "NotFound", message: "no such event" });
-      if (!["going", "notgoing", "interested"].includes(input.intent)) {
-        return json(res, 400, { error: "InvalidRequest", message: "unknown intent" });
-      }
-      const before = mySeats.get(seatKey(req, input.eventRkey)) ?? null;
-      let state = "none";
-      if (input.intent === "going") state = seats.attendance === "approval" ? "requested" : "confirmed";
-      if (before === "confirmed") seats.confirmed -= 1;
-      if (before === "requested") seats.requested -= 1;
-      if (state === "confirmed") seats.confirmed += 1;
-      if (state === "requested") seats.requested += 1;
-      if (state === "none") mySeats.delete(seatKey(req, input.eventRkey));
-      else mySeats.set(seatKey(req, input.eventRkey), state);
-      return json(res, 200, { state, decidedBy: "self" });
-    }
-
     case "social.scenius.createEvent":
     case "social.scenius.updateEvent": {
-      if (!signedIn && !asService) {
+      if (!user && !asService) {
         return json(res, 401, { error: "AuthRequired", message: "sign in first" });
       }
       const input = await readBody(req);
-      // Mirrors the AppView's require_owner_or_builder: a plain member may
-      // not write under the collective.
-      if (!asService && req.headers.cookie?.includes(`${SESSION_COOKIE}=mock-member`) && input.authority === SCENE_DID) {
+      if (!asService && user && members.get(user.did)?.role === "member" && input.authority === SCENE_DID) {
         return json(res, 403, { error: "Forbidden", message: "only a Builder of the collective may create an event" });
       }
       if (String(input.name ?? "").includes("forbidden")) {
         return json(res, 403, { error: "Forbidden", message: "only a Builder of the collective may edit an event" });
       }
       events.set(input.rkey, recordFromInput(input.rkey, input));
-      // The seat config lives in a sibling record; getEvents never carries it,
-      // so the site can only read it back through getEventAttendance.
       const seats = attendance.get(input.rkey) ?? {
         confirmed: 0, waitlisted: 0, requested: 0, guests: [],
       };
@@ -886,14 +1024,14 @@ const server = http.createServer(async (req, res) => {
       });
       return json(res, 200, {
         eventUri: `at://${input.authority ?? USER_DID}/community.lexicon.calendar.event/${input.rkey}`,
-        eventCid: "bafymock",
+        eventCid: `bafymock${input.rkey}`,
         audience: "public",
         visibility: "public",
       });
     }
 
     case "social.scenius.deleteEvent": {
-      if (!signedIn && !asService) {
+      if (!user && !asService) {
         return json(res, 401, { error: "AuthRequired", message: "sign in first" });
       }
       const input = await readBody(req);
@@ -902,8 +1040,8 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { deleted: true });
     }
 
-    // A peephole for the e2e script: what the last proposeInvite actually
-    // carried upstream. Not an AppView method — deliberately outside /xrpc.
+    // ------------------------------------------------------------ peepholes
+
     case "/__setRole": {
       const did = url.searchParams.get("did") ?? "";
       const role = url.searchParams.get("role") ?? "";
@@ -915,10 +1053,11 @@ const server = http.createServer(async (req, res) => {
     }
 
     case "/__expire": {
-      const token = url.searchParams.get("token") ?? "";
-      if (url.searchParams.get("on") === "0") expiredSessions.delete(token);
-      else expiredSessions.add(token);
-      return json(res, 200, { ok: true });
+      const raw = url.searchParams.get("did") || url.searchParams.get("token") || "";
+      const did = PERSONA_ALIASES[raw] ?? findAccountByHint(raw)?.did ?? raw;
+      if (url.searchParams.get("on") === "0") expiredDids.delete(did);
+      else if (did) expiredDids.add(did);
+      return json(res, 200, { ok: true, did });
     }
 
     case "/__sawCookies": {
@@ -934,14 +1073,9 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-// Node closes idle keep-alive sockets after 5s by default, and the Worker
-// runtime pools its outbound connections — a step of the wizard that lands a
-// few seconds after the previous one then races a socket the mock is closing
-// and surfaces as a spurious 502. Real AppViews sit behind far longer idle
-// timeouts; keep the mock from manufacturing a flake the code doesn't have.
 server.keepAliveTimeout = 120_000;
 server.headersTimeout = 125_000;
 
 server.listen(PORT, "127.0.0.1", () => {
-  console.log(`regenOS mock listening on http://127.0.0.1:${PORT} (scene ${SCENE_DID})`);
+  console.log(`Techne/regenOS mock listening on ${BASE} (scene ${SCENE_DID})`);
 });

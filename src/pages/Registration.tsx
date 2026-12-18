@@ -50,7 +50,7 @@ const Registration = () => {
   );
 
   // After a new registration: invite an account (signed out), or point at the calendar (signed in).
-  const successExtra = (email: string) => {
+  const successExtra = () => {
     if (!laneOn) return null;
     if (did) {
       return (
@@ -64,20 +64,20 @@ const Registration = () => {
     }
     return (
       <div className="pt-2">
-        <Button size="lg" variant="community" className="h-auto min-h-11 max-w-full whitespace-normal py-2" data-testid="register-create-account" onClick={() => openSignInWith({ email, returnTo: "/events" })}>
+        <Button size="lg" variant="community" className="h-auto min-h-11 max-w-full whitespace-normal py-2" data-testid="register-create-account" onClick={() => openSignInWith({ returnTo: "/events" })}>
           {tr("app.createAccountToRsvp")}
         </Button>
       </div>
     );
   };
 
-  const renderOutcome = (outcome: SubmitOutcome, email: string) => {
+  const renderOutcome = (outcome: SubmitOutcome) => {
     if (outcome.alreadyRegistered) {
       return card(
         <>
           <p className="text-lg">{tr("app.emailAlreadyRegistered")}</p>
           {laneOn && !did && (
-            <Button size="lg" variant="community" onClick={() => openSignInWith({ email, returnTo: "/register?edit=1" })}>
+            <Button size="lg" variant="community" onClick={() => openSignInWith({ returnTo: "/register?edit=1" })}>
               {tr("nav.signIn")}
             </Button>
           )}

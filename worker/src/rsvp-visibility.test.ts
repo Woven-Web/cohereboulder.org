@@ -5,7 +5,7 @@ vi.hoisted(() => {
 });
 
 import { handleMemberRsvps, handleMyRsvps, handleMyRsvpVisibility, type RsvpVisibilityEnv } from "./rsvp-visibility";
-import { testD1 } from "./test-d1";
+import { seedTechneSession, testD1 } from "./test-d1";
 
 const SCENE = "did:plc:mockscene";
 const ME = "did:plc:me";
@@ -24,7 +24,7 @@ const EVENTS: Record<string, { name: string; startsAt: string; guests: string[] 
 
 function makeEnv() {
   return {
-    cohere: testD1(["../migrations/0011_members.sql"]),
+    cohere: testD1(["../migrations/0011_members.sql", "../migrations/0017_techne_oauth.sql"]),
     REGENOS_LOGIN_ENABLED: "true",
     REGENOS_BASE_URL: "https://upstream.test",
     REGENOS_COLLECTIVE_DID: SCENE,
@@ -32,14 +32,18 @@ function makeEnv() {
 }
 type Env = ReturnType<typeof makeEnv>;
 
-const sessions: Record<string, string> = { me: ME, peer: PEER, outsider: OUTSIDER, stranger: STRANGER };
+let cookies: Record<string, string> = {};
+async function seedUsers(env: Env) {
+  cookies = {
+    me: await seedTechneSession(env.cohere, { did: ME, handle: "me.techne.town" }),
+    peer: await seedTechneSession(env.cohere, { did: PEER, handle: "peer.techne.town" }),
+    outsider: await seedTechneSession(env.cohere, { did: OUTSIDER, handle: "outsider.techne.town" }),
+    stranger: await seedTechneSession(env.cohere, { did: STRANGER, handle: "stranger.techne.town" }),
+  };
+}
 function stubUpstream({ rosterDown = false } = {}) {
-  const spy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+  const spy = vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input));
-    if (url.pathname.endsWith("getSession")) {
-      const who = /__Host-rs_session=([^;]+)/.exec(new Headers(init?.headers).get("Cookie") ?? "")?.[1];
-      return Response.json(who && sessions[who] ? { did: sessions[who] } : {});
-    }
     if (url.pathname.endsWith("getSceneMembers")) {
       return rosterDown ? new Response("x", { status: 500 }) : Response.json({ members: [{ did: ME, role: "member" }, { did: PEER, role: "member" }] });
     }
@@ -60,14 +64,14 @@ afterEach(() => vi.unstubAllGlobals());
 const req = (path: string, who: string | null, method = "GET", body?: unknown) =>
   new Request(`https://cohere.test${path}`, {
     method,
-    headers: { ...(who ? { Cookie: `__Host-rs_session=${who}; cohere_session=secret` } : {}), "Content-Type": "application/json" },
+    headers: { ...(who && cookies[who] ? { Cookie: `${cookies[who]}; cohere_session=secret` } : {}), "Content-Type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
 const visibilityRow = (env: Env, did: string) => env.cohere.raw.prepare("SELECT * FROM profile_rsvp_visibility WHERE did = ?").all(did)[0] as Record<string, unknown> | undefined;
 
 describe("GET/PUT /api/me/rsvp-visibility", () => {
   let env: Env;
-  beforeEach(() => { env = makeEnv(); stubUpstream(); });
+  beforeEach(async () => { env = makeEnv(); await seedUsers(env); stubUpstream(); });
 
   it("defaults to members, nothing hidden, and writes nothing on read", async () => {
     const res = await handleMyRsvpVisibility(req("/api/me/rsvp-visibility", "me"), env);
@@ -120,7 +124,7 @@ describe("GET/PUT /api/me/rsvp-visibility", () => {
 
 describe("GET /api/me/rsvps", () => {
   let env: Env;
-  beforeEach(() => { env = makeEnv(); stubUpstream(); });
+  beforeEach(async () => { env = makeEnv(); await seedUsers(env); stubUpstream(); });
 
   it("lists my confirmed regenOS RSVPs on upcoming events, with hidden flags, soonest first", async () => {
     await handleMyRsvpVisibility(req("/api/me/rsvp-visibility", "me", "PUT", { event: ev("walk"), hidden: true }), env);
@@ -139,7 +143,7 @@ describe("GET /api/members/:did/rsvps", () => {
     const res = await handleMemberRsvps(req(`/api/members/${target}/rsvps`, who), env, target);
     return { status: res.status, names: ((await res.clone().json()) as { rsvps?: { name: string }[] }).rsvps?.map((r) => r.name) };
   };
-  beforeEach(() => { env = makeEnv(); stubUpstream(); });
+  beforeEach(async () => { env = makeEnv(); await seedUsers(env); stubUpstream(); });
 
   it("shows a member's RSVPs to other members by default", async () => {
     expect(await names("peer", ME)).toEqual({ status: 200, names: ["Harvest Feast", "Ecology Walk"] });

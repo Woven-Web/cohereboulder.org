@@ -315,10 +315,10 @@ export const translations = {
     signedInAs: { en: "Signed in as", es: "Sesión iniciada como" },
     closeDialog: { en: "Close dialog", es: "Cerrar diálogo" },
     accountMenu: { en: "Your account", es: "Tu cuenta" },
-    signInDialogTitle: { en: "Sign in or join COhere", es: "Inicia sesión o únete a COhere" },
+    signInDialogTitle: { en: "Sign in to COhere", es: "Inicia sesión en COhere" },
     signInDialogBody: {
-      en: "A new email creates your free COhere account. Your sign-in link comes from noreply@cohereboulder.org.",
-      es: "Un correo nuevo crea tu cuenta gratuita de COhere. Tu enlace para iniciar sesión llega de noreply@cohereboulder.org.",
+      en: "Use your Techne account to RSVP, join the members board, and host events — or create a free account in a moment.",
+      es: "Usa tu cuenta de Techne para confirmar asistencia, participar en el foro y organizar eventos — o crea una cuenta gratuita en un momento.",
     },
     announcement: {
       en: "COhere continues weaving Boulder's resilient community. Join our newsletter to stay connected!",
@@ -1119,7 +1119,7 @@ export const translations = {
         es: "Algo salió mal. Por favor, inténtalo de nuevo.",
       },
     },
-    // Hosting events with a COhere (regenOS) account — the whole block only
+    // Hosting events with a COhere (Techne) account — the whole block only
     // renders when the Worker's REGENOS_LOGIN_ENABLED flag is on.
     host: {
       signInPrompt: {
@@ -1129,46 +1129,6 @@ export const translations = {
       signInButton: {
         en: "Sign in to host events",
         es: "Inicia sesión para organizar eventos",
-      },
-      panelTitle: {
-        en: "Sign in or join COhere",
-        es: "Inicia sesión o únete a COhere",
-      },
-      emailLabel: {
-        en: "Email",
-        es: "Correo electrónico",
-      },
-      emailHelp: {
-        en: "A new email creates your free account. Your link comes from noreply@cohereboulder.org.",
-        es: "Un correo nuevo crea tu cuenta gratuita. Tu enlace llega de noreply@cohereboulder.org.",
-      },
-      continue: {
-        en: "Email me a link",
-        es: "Envíame un enlace",
-      },
-      checking: {
-        en: "Checking…",
-        es: "Comprobando…",
-      },
-      checkEmailTitle: {
-        en: "Check your email",
-        es: "Revisa tu correo",
-      },
-      checkEmailBodyNew: {
-        en: "We sent a link to finish creating your account. Open it on this device to continue.",
-        es: "Te enviamos un enlace para terminar de crear tu cuenta. Ábrelo en este dispositivo para continuar.",
-      },
-      checkEmailBodyReturning: {
-        en: "Welcome back! We sent you a sign-in link. Open it on this device and you'll be signed in.",
-        es: "¡Bienvenido/a de nuevo! Te enviamos un enlace de acceso. Ábrelo en este dispositivo y quedarás conectado/a.",
-      },
-      checkEmailDone: {
-        en: "I've clicked the link",
-        es: "Ya hice clic en el enlace",
-      },
-      tryAnotherEmail: {
-        en: "Try a different email",
-        es: "Probar otro correo",
       },
       signedInAs: {
         en: "Signed in as",
@@ -2383,57 +2343,27 @@ export const translations = {
     },
   },
 
-  // The /login page — where a NEW user's emailed magic link lands, and the
-  // short wizard (confirm link → pick a handle → account minted) that follows.
-  login: {
-    verifying: {
-      en: "Confirming your sign-in link…",
-      es: "Confirmando tu enlace de acceso…",
+  // Sign in with Techne (ATProto OAuth 2.1) — TechneSignInPanel & /login.
+  techne: {
+    signInButton: {
+      en: "Sign in with Techne",
+      es: "Iniciar sesión con Techne",
     },
-    invalidTitle: {
-      en: "That link didn't work",
-      es: "Ese enlace no funcionó",
+    createButton: {
+      en: "Create an account",
+      es: "Crear una cuenta",
     },
-    invalidBody: {
-      en: "It may have expired, already been used, or been opened in a different browser than the one you started in. Head back to the calendar and request a new one.",
-      es: "Puede que haya expirado, que ya se haya usado o que se haya abierto en un navegador distinto al que usaste al inicio. Vuelve al calendario y solicita uno nuevo.",
+    errorCancelled: {
+      en: "Sign-in was cancelled. You can try again whenever you're ready.",
+      es: "Se canceló el inicio de sesión. Puedes intentarlo de nuevo cuando quieras.",
     },
-    chooseHandleTitle: {
-      en: "Choose your handle",
-      es: "Elige tu nombre de usuario",
+    errorExpired: {
+      en: "That sign-in attempt expired. Please try again.",
+      es: "Ese intento de inicio de sesión expiró. Inténtalo de nuevo.",
     },
-    chooseHandleBody: {
-      en: "This becomes your address in the community network — lowercase letters and numbers, like a username.",
-      es: "Este será tu dirección en la red comunitaria — letras minúsculas y números, como un nombre de usuario.",
-    },
-    handlePreview: { en: "Your handle will be:", es: "Tu nombre de usuario será:" },
-    handleLabel: {
-      en: "Handle",
-      es: "Nombre de usuario",
-    },
-    finishButton: {
-      en: "Create my account",
-      es: "Crear mi cuenta",
-    },
-    creating: {
-      en: "Creating your account…",
-      es: "Creando tu cuenta…",
-    },
-    welcomeTitle: {
-      en: "You're signed in!",
-      es: "¡Has iniciado sesión!",
-    },
-    welcomeBody: {
-      en: "Your account is ready. You can now add events to the community calendar.",
-      es: "Tu cuenta está lista. Ahora puedes añadir eventos al calendario comunitario.",
-    },
-    goToCalendar: {
-      en: "Go to the calendar",
-      es: "Ir al calendario",
-    },
-    adminLink: {
-      en: "Organizer? Sign in at /admin",
-      es: "¿Eres organizador/a? Inicia sesión en /admin",
+    errorGeneric: {
+      en: "We couldn't complete sign-in with Techne just now. Please try again in a moment.",
+      es: "No pudimos completar el inicio de sesión con Techne ahora mismo. Inténtalo de nuevo en un momento.",
     },
   },
 

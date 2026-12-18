@@ -1,7 +1,7 @@
 // Cross-site request refusal for cookie-authenticated mutations.
 //
-// The admin session is a cookie whose attributes regenOS controls
-// (`__Host-rs_session`), so this Worker does not rely on SameSite. Any
+// The session is a cookie (`__Host-cohere_techne` / `cohere_session`); as
+// defense-in-depth this Worker does not rely solely on SameSite. Any
 // request other than GET/HEAD must prove it came from this origin: an Origin
 // header equal to the request's own, or — when a client sends none — a
 // browser-set Sec-Fetch-Site of same-origin/none. Neither header present
@@ -22,10 +22,8 @@ export function crossSiteRefusal(request: Request, url: URL): Response | null {
 }
 
 // ---------------------------------------------------------------------------
-// CSRF guard for cookie-authenticated writes that do NOT sit behind the admin
-// session's SameSite=Lax cookie (worker/src/auth.ts): the members area rides
-// regenOS's `__Host-rs_session`, whose SameSite we don't control, so the Worker
-// refuses cross-site writes itself.
+// CSRF guard for cookie-authenticated writes on member routes: the Worker
+// refuses cross-site writes itself as defense-in-depth alongside SameSite=Lax.
 //
 //   * Sec-Fetch-Site: cross-site            → 403
 //   * an Origin that isn't this Worker's    → 403

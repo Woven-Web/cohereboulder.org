@@ -14,7 +14,7 @@ import { moderateRecords, type CircleRecord } from "./board-moderation";
 import { handleXrpcProxy } from "./regenos-auth";
 import { resetRosterCache } from "./roster";
 import { handleMyRsvpVisibility } from "./rsvp-visibility";
-import { testD1, testKV } from "./test-d1";
+import { seedTechneSession, testD1, testKV } from "./test-d1";
 
 const SCENE = "did:plc:mockscene";
 const ME = "did:plc:me";
@@ -24,7 +24,7 @@ const ORIGIN = "https://cohere.test";
 
 function makeEnv(extra: Record<string, unknown> = {}) {
   return {
-    cohere: testD1(["../migrations/0011_members.sql"]),
+    cohere: testD1(["../migrations/0011_members.sql", "../migrations/0017_techne_oauth.sql"]),
     COHERE_AUTH: testKV(),
     REGENOS_LOGIN_ENABLED: "true",
     REGENOS_BASE_URL: "https://upstream.test",
@@ -33,14 +33,20 @@ function makeEnv(extra: Record<string, unknown> = {}) {
   } as unknown as Parameters<typeof handleCreateReport>[1] & Parameters<typeof handleMyRsvpVisibility>[1] & { cohere: ReturnType<typeof testD1> };
 }
 
+async function seedEnv(extra: Record<string, unknown> = {}) {
+  const env = makeEnv(extra);
+  const cookies: Record<string, string> = {};
+  if (env.cohere) {
+    cookies.me = await seedTechneSession(env.cohere, { did: ME, handle: "me.techne.town" });
+    cookies.peer = await seedTechneSession(env.cohere, { did: PEER, handle: "peer.techne.town" });
+    cookies.outsider = await seedTechneSession(env.cohere, { did: OUTSIDER, handle: "outsider.techne.town" });
+  }
+  return { env, cookies };
+}
+
 function stubUpstream() {
-  const spy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+  const spy = vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input));
-    if (url.pathname.endsWith("getSession")) {
-      const who = /__Host-rs_session=([^;]+)/.exec(new Headers(init?.headers).get("Cookie") ?? "")?.[1];
-      const dids: Record<string, string> = { me: ME, peer: PEER, outsider: OUTSIDER };
-      return Response.json(who && dids[who] ? { did: dids[who] } : {});
-    }
     if (url.pathname.endsWith("getSceneMembers")) return Response.json({ members: [{ did: ME, role: "member" }, { did: PEER, role: "member" }] });
     if (/listCircleProfiles|listCirclePosts|getCircleThread/.test(url.pathname)) {
       return Response.json({ records: [{ uri: `at://${PEER}/coop.lexicon.profile/self`, author: PEER, record: { displayName: "Pia Peer" } }] });
@@ -53,19 +59,21 @@ function stubUpstream() {
 beforeEach(() => { resetRosterCache(); });
 afterEach(() => vi.unstubAllGlobals());
 
-const cookie = (who: string) => `__Host-rs_session=${who}; cohere_session=secret`;
+const cookieHeader = (cookies: Record<string, string>, who: string) => `${cookies[who] ?? ""}; cohere_session=secret`;
 
 // --------------------------------------------------------------------- 1: gate
 
 describe("the circle proxy is member-gated on the server", () => {
-  const proxy = (nsid: string, who: string | null, init: RequestInit = {}, search = `?collective=${SCENE}`, env = makeEnv()) => {
+  let env: ReturnType<typeof makeEnv>;
+  let cookies: Record<string, string>;
+  const proxy = (nsid: string, who: string | null, init: RequestInit = {}, search = `?collective=${SCENE}`, targetEnv = env) => {
     const url = new URL(`${ORIGIN}/xrpc/social.scenius.${nsid}${search}`);
-    const headers: Record<string, string> = { ...(init.headers as object), ...(who ? { Cookie: cookie(who) } : {}) };
-    return handleXrpcProxy(new Request(url, { ...init, headers }), env, url);
+    const headers: Record<string, string> = { ...(init.headers as object), ...(who ? { Cookie: cookieHeader(cookies, who) } : {}) };
+    return handleXrpcProxy(new Request(url, { ...init, headers }), targetEnv, url);
   };
   const post = (body: unknown) => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
-  beforeEach(() => { stubUpstream(); });
+  beforeEach(async () => { ({ env, cookies } = await seedEnv()); stubUpstream(); });
 
   it.each(["listCircleProfiles", "listCirclePosts", "getCircleThread"])("answers a signed-in non-member 403 on %s, with no names", async (nsid) => {
     const res = await proxy(nsid, "outsider");
@@ -87,10 +95,7 @@ describe("the circle proxy is member-gated on the server", () => {
     expect(await res.text()).toContain("Pia Peer");
   });
   it("is a 503, not an open door, when the roster cannot be read", async () => {
-    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
-      const path = new URL(String(input)).pathname;
-      return path.endsWith("getSession") ? Response.json({ did: ME }) : new Response("down", { status: 500 });
-    }));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("down", { status: 500 })));
     expect((await proxy("listCircleProfiles", "me")).status).toBe(503);
   });
   it("caches the roster briefly for members", async () => {
@@ -107,20 +112,22 @@ describe("the circle proxy is member-gated on the server", () => {
 // --------------------------------------------------------------------- 2: CSRF
 
 describe("cookie-authenticated writes refuse cross-site requests", () => {
-  const headers = (extra: Record<string, string> = {}) => ({ "Content-Type": "application/json", Cookie: cookie("me"), ...extra });
+  let env: ReturnType<typeof makeEnv>;
+  let cookies: Record<string, string>;
+  const headers = (extra: Record<string, string> = {}) => ({ "Content-Type": "application/json", Cookie: cookieHeader(cookies, "me"), ...extra });
   const report = (extra: Record<string, string> = {}, body = JSON.stringify({ uri: `at://${PEER}/coop.lexicon.post/3k`, reason: "spam" })) =>
-    handleCreateReport(new Request(`${ORIGIN}/api/board/reports`, { method: "POST", headers: headers(extra), body }), makeEnv());
+    handleCreateReport(new Request(`${ORIGIN}/api/board/reports`, { method: "POST", headers: headers(extra), body }), env);
   const visibility = (extra: Record<string, string> = {}, contentType = "application/json") =>
     handleMyRsvpVisibility(new Request(`${ORIGIN}/api/me/rsvp-visibility`, {
       method: "PUT", headers: { ...headers(extra), "Content-Type": contentType }, body: JSON.stringify({ mode: "nobody" }),
-    }), makeEnv());
+    }), env);
   const circleWrite = (extra: Record<string, string> = {}, contentType = "application/json") => {
     const url = new URL(`${ORIGIN}/xrpc/social.scenius.createCirclePost`);
     return handleXrpcProxy(new Request(url, {
       method: "POST", headers: { ...headers(extra), "Content-Type": contentType }, body: JSON.stringify({ collective: SCENE, post: {} }),
-    }), makeEnv(), url);
+    }), env, url);
   };
-  beforeEach(() => { stubUpstream(); });
+  beforeEach(async () => { ({ env, cookies } = await seedEnv()); stubUpstream(); });
 
   const cases: [string, (extra?: Record<string, string>, ct?: string) => Promise<Response>][] = [
     ["POST /api/board/reports", (e) => report(e)],
@@ -150,7 +157,6 @@ describe("cookie-authenticated writes refuse cross-site requests", () => {
     expect((await circleWrite({}, "text/plain")).status).toBe(415);
   });
   it("changes nothing when it refuses", async () => {
-    const env = makeEnv();
     const res = await handleMyRsvpVisibility(new Request(`${ORIGIN}/api/me/rsvp-visibility`, {
       method: "PUT", headers: headers({ "Sec-Fetch-Site": "cross-site" }), body: JSON.stringify({ mode: "nobody" }),
     }), env);
@@ -195,11 +201,12 @@ describe("the approval hook uses when the Worker first saw a post", () => {
 // ------------------------------------------------- 4: fail closed w/o D1 binding
 
 describe("moderated reads fail closed", () => {
-  it("answers 502 on listCirclePosts when the D1 binding is missing, without the upstream page", async () => {
+  it("answers 502 on listCirclePosts when moderation tables are missing, without the upstream page", async () => {
     stubUpstream();
-    const env = makeEnv({ cohere: undefined });
+    const { env, cookies } = await seedEnv();
+    env.cohere.raw.exec("DROP TABLE board_moderation");
     const url = new URL(`${ORIGIN}/xrpc/social.scenius.listCirclePosts?collective=${SCENE}`);
-    const res = await handleXrpcProxy(new Request(url, { headers: { Cookie: cookie("me") } }), env as never, url);
+    const res = await handleXrpcProxy(new Request(url, { headers: { Cookie: cookieHeader(cookies, "me") } }), env as never, url);
     expect(res.status).toBe(502);
     expect(await res.text()).not.toContain("Pia Peer");
   });

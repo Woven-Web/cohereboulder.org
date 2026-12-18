@@ -40,8 +40,11 @@ MOCK_NOTIFY=1 PORT="$P_MOCK" setsid node scripts/regenos-mock.mjs >"$SCRATCH/moc
 wait_for "http://127.0.0.1:$P_MOCK/xrpc/social.scenius.getEvents" "regenOS mock"
 setsid node node_modules/wrangler/bin/wrangler.js dev --port "$P_WORKER" --inspector-port "$P_INSPECT" "${PERSIST[@]}" \
   --var REGENOS_LOGIN_ENABLED:true \
+  --var "PUBLIC_BASE_URL:http://127.0.0.1:$P_WORKER" \
   --var REGENOS_SERVICE_TOKEN:mock-token \
   --var "REGENOS_BASE_URL:http://127.0.0.1:$P_MOCK" \
+  --var "TECHNE_PDS_URL:http://127.0.0.1:$P_MOCK" \
+  --var "TECHNE_PLC_URL:http://127.0.0.1:$P_MOCK/plc" \
   --var REGENOS_COLLECTIVE_DID:did:plc:mockscene \
   --var "E2E_LISTING_NOW:$E2E_LISTING_NOW" \
   >"$SCRATCH/worker.log" 2>&1 & PIDS+=("$!")

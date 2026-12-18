@@ -17,7 +17,7 @@ import { companionRoute } from "./companion";
 import { addEmailPatch, offerEmailToo } from "../../src/lib/notify";
 import { handleNotify } from "./notify";
 import { runNotifyCron, type Deps, type NotifyEnv } from "./notify-send";
-import { testD1, testKV } from "./test-d1";
+import { seedTechneSession, testD1, testKV } from "./test-d1";
 
 const BASE = "https://cohereboulder.org";
 const MOCK = "http://127.0.0.1:10049";
@@ -28,6 +28,7 @@ const DEVICE = "00000000-0000-4000-8000-0000000000aa";
 const NIGHT = [new Date("2026-10-17T02:00:00Z"), new Date("2026-10-18T02:00:00Z"), new Date("2026-10-19T02:00:00Z")];
 
 let env: NotifyEnv & { cohere: ReturnType<typeof testD1> };
+let raeCookie: string;
 let receiver: { fixture: { publicKey: string; privateKey: string; subject: string; endpoint: string; p256dh: string; auth: string }; receive: (h: Record<string, string>, b: Uint8Array) => Record<string, unknown> };
 let pushed: Record<string, unknown>[];
 let mails: { to: string; message: MailMessage }[];
@@ -59,7 +60,8 @@ beforeEach(async () => {
     events: async () => [event("a", "2026-10-17T18:00:00Z"), event("b", "2026-10-18T18:00:00Z"), event("c", "2026-10-19T18:00:00Z")],
     guests: async () => new Set(),
   };
-  // A signed-in regenOS account whose verified address is the one they registered with, and the push service.
+  // A signed-in Techne account whose verified address is the one they registered with, and the push service.
+  raeCookie = await seedTechneSession(env.cohere, { did: DID, handle: "rae.techne.town", email: EMAIL, emailConfirmed: true });
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input));
     if (url.origin === MOCK) {
@@ -67,9 +69,6 @@ beforeEach(async () => {
       pushed.push(receiver.receive(Object.fromEntries(new Headers(init?.headers)), init?.body as Uint8Array));
       return new Response(null, { status: 201 });
     }
-    const signedIn = /__Host-rs_session=rae/.test(new Headers(init?.headers).get("Cookie") ?? "");
-    if (url.pathname.endsWith("getSession")) return Response.json(signedIn ? { did: DID } : {});
-    if (url.pathname.endsWith("getMyContactPref")) return Response.json({ channels: signedIn ? [{ kind: "email", address: EMAIL, verified: true }] : [] });
     return Response.json({});
   }));
 
@@ -83,7 +82,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 const notify = (method: string, path: string, body?: unknown) =>
   handleNotify(new Request(`${BASE}${path}`, {
-    method, headers: { "Content-Type": "application/json", Origin: BASE, Cookie: "__Host-rs_session=rae" }, body: body === undefined ? undefined : JSON.stringify(body),
+    method, headers: { "Content-Type": "application/json", Origin: BASE, Cookie: raeCookie }, body: body === undefined ? undefined : JSON.stringify(body),
   }), env, new URL(`${BASE}${path}`)) as Promise<Response>;
 
 /** What the app does when the person taps "Allow": subscribe, then say whose phone it is. */

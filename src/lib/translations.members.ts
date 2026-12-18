@@ -11,6 +11,10 @@ export const membersTranslations = {
   visible,
   loading: { en: "Loading…", es: "Cargando…" },
   loadError: { en: "We couldn’t load this just now. Try again in a moment.", es: "No pudimos cargar esto ahora. Inténtalo de nuevo en un momento." },
+  scopeUnavailable: {
+    en: "This part of the members space isn’t available through Techne sign-in yet. Check back soon or reach out to the organizers.",
+    es: "Esta parte del espacio de miembros todavía no está disponible con el inicio de sesión de Techne. Vuelve pronto o escribe a las organizadoras.",
+  },
   retry: { en: "Try again", es: "Reintentar" },
   gate: {
     soonTitle: { en: "The COhere Board opens soon", es: "El foro de COhere abre pronto" },

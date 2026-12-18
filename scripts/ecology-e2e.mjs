@@ -19,6 +19,7 @@
 // The Subscribe-to-calendar dialog wears the look (event page EN/ES, Calendar EN) at 390 and 1280.
 import { mkdir } from "node:fs/promises";
 import { chromium } from "playwright";
+import { signInBrowser } from "./lib/e2e-auth.mjs";
 
 const [base, mock, shots] = process.argv.slice(2);
 if (!base || !mock) { console.error("usage: node scripts/ecology-e2e.mjs <wrangler-dev-url> <regenos-mock-url> [shots-dir]"); process.exit(2); }
@@ -48,7 +49,7 @@ async function session({ width, height, when = DAY3, member = null }) {
   if (when) await context.clock.setFixedTime(new Date(when));
   await context.route("https://www.youtube.com/**", (r) => r.fulfill({ contentType: "text/html", body: "" }));
   await context.route("**/Ecosystem.pdf", (r) => r.fulfill({ contentType: "text/html", body: "" }));
-  if (member) await context.addCookies([{ name: "__Host-rs_session", value: member, domain: "127.0.0.1", path: "/", secure: true, httpOnly: true, sameSite: "Lax" }]);
+  if (member) await signInBrowser(context, base, member);
   // WIDE_FONTS=1 swaps in a wide system face, standing in for a CI runner's fallback metrics.
   if (process.env.WIDE_FONTS) await context.addInitScript(() => { document.addEventListener("DOMContentLoaded", () => { const st = document.createElement("style"); st.textContent = "*{font-family:'DejaVu Sans',Verdana,sans-serif !important;letter-spacing:.03em}"; document.head.append(st); }); });
   const page = await context.newPage();
@@ -161,7 +162,7 @@ for (const [w, h] of SIZES) {
 // ───────────── Hybrid pages ─────────────
 for (const [w, h] of SIZES) {
   const { context, page, errors } = await session({ width: w, height: h });
-  for (const path of ["/login?token=bogus", "/propose", "/co-create", "/archive", "/join-2025", "/presskit", "/no-such-page"]) {
+  for (const path of ["/login", "/propose", "/co-create", "/archive", "/join-2025", "/presskit", "/no-such-page"]) {
     await go(page, path);
     await page.locator("h1, h2").first().waitFor();
     await page.waitForTimeout(250);

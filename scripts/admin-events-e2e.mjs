@@ -241,10 +241,10 @@ try {
   // ── 7. Access: the roster, an invite, a role change, a revoke ─────────────
   step = "access tab";
   await openTab("Access");
-  await page.locator("#accessrows tr", { hasText: "cohere-site.scenius.social" }).waitFor({
+  await page.locator("#accessrows tr", { hasText: "cohere-site.techne.town" }).waitFor({
     timeout: 15_000,
   });
-  const serviceRow = page.locator("#accessrows tr", { hasText: "cohere-site.scenius.social" });
+  const serviceRow = page.locator("#accessrows tr", { hasText: "cohere-site.techne.town" });
   expect(
     (await serviceRow.innerText()).includes("site service account"),
     "the site's own account is labelled and has no controls",

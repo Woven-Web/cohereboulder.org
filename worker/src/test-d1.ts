@@ -93,3 +93,66 @@ export function testKV() {
     },
   };
 }
+
+let cachedTestDpopJwk: string | null = null;
+async function testDpopJwk(): Promise<string> {
+  if (!cachedTestDpopJwk) {
+    const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+    cachedTestDpopJwk = JSON.stringify(await crypto.subtle.exportKey("jwk", pair.privateKey));
+  }
+  return cachedTestDpopJwk;
+}
+
+/** Seed a real Techne OAuth + web session into testD1 and return its Cookie header value. */
+export async function seedTechneSession(
+  db: ReturnType<typeof testD1>,
+  opts: {
+    did: string;
+    handle?: string | null;
+    email?: string | null;
+    emailConfirmed?: boolean;
+    homeAccount?: boolean;
+    pdsUrl?: string;
+    accessToken?: string;
+    token?: string;
+    expiresAt?: string;
+  },
+): Promise<string> {
+  const token = opts.token ?? `test-sid-${opts.did.replace(/[^a-z0-9]/gi, "")}-${Math.random().toString(36).slice(2, 10)}0000000000000000000000`;
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+  const idHash = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const now = new Date().toISOString();
+  const expiresAt = opts.expiresAt ?? new Date(Date.now() + 86_400_000).toISOString();
+  const pds = opts.pdsUrl ?? "https://pds.test";
+  const dpopJwk = await testDpopJwk();
+  await db
+    .prepare(
+      `INSERT INTO techne_oauth_sessions
+       (did, pds_url, issuer, token_endpoint, revocation_endpoint, access_token, refresh_token, expires_at, dpop_jwk, dpop_nonce, scope, handle, email, email_confirmed, home_account, updated_at)
+       VALUES (?1, ?2, ?2, ?3, ?4, ?5, 'rt-test', ?6, ?7, NULL, 'atproto transition:email', ?8, ?9, ?10, ?11, ?12)
+       ON CONFLICT(did) DO UPDATE SET
+         pds_url = excluded.pds_url, access_token = excluded.access_token, expires_at = excluded.expires_at,
+         handle = excluded.handle, email = excluded.email, email_confirmed = excluded.email_confirmed,
+         home_account = excluded.home_account, updated_at = excluded.updated_at`,
+    )
+    .bind(
+      opts.did,
+      pds,
+      `${pds}/oauth/token`,
+      `${pds}/oauth/revoke`,
+      opts.accessToken ?? `at-${opts.did}`,
+      expiresAt,
+      dpopJwk,
+      opts.handle ?? null,
+      opts.email ?? null,
+      opts.emailConfirmed ?? Boolean(opts.email) ? 1 : 0,
+      opts.homeAccount ?? true ? 1 : 0,
+      now,
+    )
+    .run();
+  await db
+    .prepare(`INSERT OR REPLACE INTO techne_web_sessions (id_hash, did, handle, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)`)
+    .bind(idHash, opts.did, opts.handle ?? null, now, expiresAt)
+    .run();
+  return `__Host-cohere_techne=${token}`;
+}

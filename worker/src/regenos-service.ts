@@ -77,7 +77,9 @@ const ROLE_CLAIM: Record<string, number> = {
  */
 const PROTECTED_HANDLES: Record<string, string> = {
   "cohere-site.scenius.social": "site service account",
+  "cohere-site.techne.town": "site service account",
   "claudeji.scenius.social": "ClaudeJi",
+  "claudeji.techne.town": "ClaudeJi",
 };
 
 /** Whether a handle is one of the site's own accounts (see PROTECTED_HANDLES). */

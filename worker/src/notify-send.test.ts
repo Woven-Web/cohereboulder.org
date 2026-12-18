@@ -269,7 +269,7 @@ describe("the morning note", () => {
     expect(await verifyLink(SECRET, unsub.split("/n/")[1], new Date())).toEqual({ p: "mailto:sam@example.org", k: "unsub", t: "morning" });
     // "Change your settings" is a link signed for this address: it opens their settings with no sign-in.
     const settings = /Change your settings: https:\/\/cohereboulder\.org\/n\/(\S+)/.exec(message.text)![1];
-    expect(await verifyLink(SECRET, settings, new Date())).toMatchObject({ p: "mailto:sam@example.org", k: "settings" });
+    expect(await verifyLink(SECRET, settings, MORNING)).toMatchObject({ p: "mailto:sam@example.org", k: "settings" });
     expect(message.html).toContain(`href="https://cohereboulder.org/n/${settings}"`);
     expect(message.html).not.toContain("/more/notifications");
   });
@@ -514,7 +514,7 @@ describe("email by default for people registered for 2026", () => {
     expect(message.headers!["List-Unsubscribe-Post"]).toBe("List-Unsubscribe=One-Click");
     expect(await verifyLink(SECRET, unsub.split("/n/")[1], new Date())).toEqual({ p: "mailto:rae@example.org", k: "unsub", t: "evening" });
     const settings = /Change your settings: https:\/\/cohereboulder\.org\/n\/(\S+)/.exec(message.text)![1];
-    expect(await verifyLink(SECRET, settings, new Date())).toMatchObject({ p: "mailto:rae@example.org", k: "settings" });
+    expect(await verifyLink(SECRET, settings, EVENING)).toMatchObject({ p: "mailto:rae@example.org", k: "settings" });
     expect(ledger()).toMatchObject([{ person_key: "mailto:rae@example.org", type: "evening", channel: "email", status: "sent" }]);
   });
   it("the same person gets no morning note and no harvest invitation unless they turn them on", async () => {

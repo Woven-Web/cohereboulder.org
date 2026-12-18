@@ -156,7 +156,10 @@ npx wrangler d1 execute cohere --local "${WRANGLER_LOCAL_ARGS[@]}" --file=worker
 start_mock ${P28944} "$PWA_SCRATCH/pwa-merge-mock-1.log"
 start_worker ${P28789} ${P28229} "$PWA_SCRATCH/pwa-merge-worker-1.log" \
   --var REGENOS_LOGIN_ENABLED:true \
+  --var PUBLIC_BASE_URL:http://127.0.0.1:${P28789} \
   --var REGENOS_BASE_URL:http://127.0.0.1:${P28944} \
+  --var TECHNE_PDS_URL:http://127.0.0.1:${P28944} \
+  --var TECHNE_PLC_URL:http://127.0.0.1:${P28944}/plc \
   --var REGENOS_COLLECTIVE_DID:did:plc:mockscene
 if ! node scripts/home-registration-e2e.mjs http://127.0.0.1:${P28789}; then
   fail=1
@@ -224,7 +227,6 @@ start_worker ${P28870} ${P28235} "$PWA_SCRATCH/pwa-merge-worker-4.log" --test-sc
   --var REGENOS_LOGIN_ENABLED:false \
   --var REGENOS_SERVICE_TOKEN:mock-token \
   --var REGENOS_BASE_URL:http://127.0.0.1:${P28948} \
-  --var REGENOS_WEB_URL:http://127.0.0.1:${P28948} \
   --var REGENOS_COLLECTIVE_DID:did:plc:mockscene
 if ! E2E_PERSIST_DIR="$PERSIST_DIR" node scripts/rsvp-e2e.mjs http://127.0.0.1:${P28870} "$SESSION_TOKEN" http://127.0.0.1:${P28948}; then
   fail=1
@@ -293,12 +295,18 @@ seed_d1_and_kv
 MOCK_ROSTER_PAGE_SIZE=1 start_mock ${P28954} "$PWA_SCRATCH/pwa-merge-mock-7.log"
 ADMIN_LOGIN_FLAG=false start_worker $((28900 + E2E_PORT_OFFSET)) $((28238 + E2E_PORT_OFFSET)) "$PWA_SCRATCH/pwa-merge-worker-7-main.log" \
   --var REGENOS_LOGIN_ENABLED:true \
+  --var "PUBLIC_BASE_URL:http://127.0.0.1:$((28900 + E2E_PORT_OFFSET))" \
   --var REGENOS_BASE_URL:http://127.0.0.1:${P28954} \
+  --var TECHNE_PDS_URL:http://127.0.0.1:${P28954} \
+  --var TECHNE_PLC_URL:http://127.0.0.1:${P28954}/plc \
   --var REGENOS_COLLECTIVE_DID:did:plc:mockscene \
   --var REGENOS_SERVICE_TOKEN:mock-token
 ADMIN_LOGIN_FLAG=true start_worker $((28901 + E2E_PORT_OFFSET)) $((28239 + E2E_PORT_OFFSET)) "$PWA_SCRATCH/pwa-merge-worker-7-rollback.log" \
   --var REGENOS_LOGIN_ENABLED:true \
+  --var "PUBLIC_BASE_URL:http://127.0.0.1:$((28901 + E2E_PORT_OFFSET))" \
   --var REGENOS_BASE_URL:http://127.0.0.1:${P28954} \
+  --var TECHNE_PDS_URL:http://127.0.0.1:${P28954} \
+  --var TECHNE_PLC_URL:http://127.0.0.1:${P28954}/plc \
   --var REGENOS_COLLECTIVE_DID:did:plc:mockscene \
   --var REGENOS_SERVICE_TOKEN:mock-token
 # The header's Organizer link, and the portal wearing the site's chrome. Runs
@@ -389,7 +397,10 @@ npx wrangler kv key put --binding COHERE_AUTH --local "${WRANGLER_LOCAL_ARGS[@]}
 start_mock ${P28956} "$PWA_SCRATCH/pwa-merge-mock-10.log"
 start_worker ${P28957} ${P28240} "$PWA_SCRATCH/pwa-merge-worker-10.log" \
   --var REGENOS_LOGIN_ENABLED:true \
+  --var PUBLIC_BASE_URL:http://127.0.0.1:${P28957} \
   --var REGENOS_BASE_URL:http://127.0.0.1:${P28956} \
+  --var TECHNE_PDS_URL:http://127.0.0.1:${P28956} \
+  --var TECHNE_PLC_URL:http://127.0.0.1:${P28956}/plc \
   --var REGENOS_COLLECTIVE_DID:did:plc:mockscene
 if ! node scripts/board-e2e.mjs http://127.0.0.1:${P28957} "$SESSION_TOKEN"; then
   tail -80 "$PWA_SCRATCH/pwa-merge-worker-10.log"
@@ -407,7 +418,10 @@ npx wrangler d1 execute cohere --local "${WRANGLER_LOCAL_ARGS[@]}" --file=worker
 start_mock ${P28958} "$PWA_SCRATCH/pwa-merge-mock-11.log"
 start_worker ${P28959} ${P28241} "$PWA_SCRATCH/pwa-merge-worker-11.log" \
   --var REGENOS_LOGIN_ENABLED:true \
+  --var PUBLIC_BASE_URL:http://127.0.0.1:${P28959} \
   --var REGENOS_BASE_URL:http://127.0.0.1:${P28958} \
+  --var TECHNE_PDS_URL:http://127.0.0.1:${P28958} \
+  --var TECHNE_PLC_URL:http://127.0.0.1:${P28958}/plc \
   --var REGENOS_COLLECTIVE_DID:did:plc:mockscene
 if ! node scripts/people-e2e.mjs http://127.0.0.1:${P28959}; then
   tail -80 "$PWA_SCRATCH/pwa-merge-worker-11.log"
@@ -427,7 +441,10 @@ npx wrangler d1 execute cohere --local "${WRANGLER_LOCAL_ARGS[@]}" --file=worker
 start_mock ${P28960} "$PWA_SCRATCH/pwa-merge-mock-12.log"
 start_worker ${P28961} ${P28242} "$PWA_SCRATCH/pwa-merge-worker-12.log" \
   --var REGENOS_LOGIN_ENABLED:true \
+  --var PUBLIC_BASE_URL:http://127.0.0.1:${P28961} \
   --var REGENOS_BASE_URL:http://127.0.0.1:${P28960} \
+  --var TECHNE_PDS_URL:http://127.0.0.1:${P28960} \
+  --var TECHNE_PLC_URL:http://127.0.0.1:${P28960}/plc \
   --var REGENOS_COLLECTIVE_DID:did:plc:mockscene
 if ! node scripts/rsvp-visibility-e2e.mjs http://127.0.0.1:${P28961}; then
   tail -80 "$PWA_SCRATCH/pwa-merge-worker-12.log"
@@ -472,7 +489,10 @@ ECO_NOW=2026-10-17T16:00:00Z
 MOCK_NOW="$ECO_NOW" start_mock ${P28964} "$PWA_SCRATCH/pwa-merge-mock-14.log"
 start_worker ${P28965} ${P28244} "$PWA_SCRATCH/pwa-merge-worker-14.log" \
   --var REGENOS_LOGIN_ENABLED:true \
+  --var PUBLIC_BASE_URL:http://127.0.0.1:${P28965} \
   --var REGENOS_BASE_URL:http://127.0.0.1:${P28964} \
+  --var TECHNE_PDS_URL:http://127.0.0.1:${P28964} \
+  --var TECHNE_PLC_URL:http://127.0.0.1:${P28964}/plc \
   --var REGENOS_COLLECTIVE_DID:did:plc:mockscene \
   --var "E2E_LISTING_NOW:$ECO_NOW"
 if ! E2E_LISTING_NOW="$ECO_NOW" node scripts/ecology-e2e.mjs http://127.0.0.1:${P28965} http://127.0.0.1:${P28964} ${LOOK_SHOTS:+$LOOK_SHOTS/ecology}; then
@@ -487,8 +507,8 @@ echo "::endgroup::"
 # Seeds two registrations BEFORE the Worker starts (a wrangler d1 write against
 # a running dev server can take it down). Signed out never overwrites; signed in
 # edits your own; AUTO_MEMBER_ON_SIGNIN on, against a mock whose setMembership
-# may add a new member. The form row has no confirmation mail, and beginSignup
-# goes to the mock.
+# may add a new member. The form row has no confirmation mail, and Sign in with
+# Techne runs against the mock's OAuth PDS.
 echo "::group::register-signin-e2e (registration + sign-in lane)"
 WRANGLER_LOCAL_ARGS=(--persist-to "$PERSIST_DIR-regsignin")
 npx wrangler d1 execute cohere --local "${WRANGLER_LOCAL_ARGS[@]}" --file=worker/schema.sql >/dev/null
@@ -505,7 +525,10 @@ npx wrangler d1 execute cohere --local "${WRANGLER_LOCAL_ARGS[@]}" --command \
 MOCK_SETMEMBERSHIP_ADDS=1 start_mock ${P28966} "$PWA_SCRATCH/pwa-merge-mock-16.log"
 start_worker ${P28967} ${P28245} "$PWA_SCRATCH/pwa-merge-worker-16.log" \
   --var REGENOS_LOGIN_ENABLED:true \
+  --var PUBLIC_BASE_URL:http://127.0.0.1:${P28967} \
   --var REGENOS_BASE_URL:http://127.0.0.1:${P28966} \
+  --var TECHNE_PDS_URL:http://127.0.0.1:${P28966} \
+  --var TECHNE_PLC_URL:http://127.0.0.1:${P28966}/plc \
   --var REGENOS_COLLECTIVE_DID:did:plc:mockscene \
   --var REGENOS_SERVICE_TOKEN:mock-token \
   --var AUTO_MEMBER_ON_SIGNIN:true
@@ -537,7 +560,10 @@ for gate_mode in grants fails; do
   start_mock ${P28966} "$PWA_SCRATCH/pwa-merge-mock-17-$gate_mode.log"
   start_worker ${P28967} ${P28245} "$PWA_SCRATCH/pwa-merge-worker-17-$gate_mode.log" \
     --var REGENOS_LOGIN_ENABLED:true \
+    --var PUBLIC_BASE_URL:http://127.0.0.1:${P28967} \
     --var REGENOS_BASE_URL:http://127.0.0.1:${P28966} \
+    --var TECHNE_PDS_URL:http://127.0.0.1:${P28966} \
+    --var TECHNE_PLC_URL:http://127.0.0.1:${P28966}/plc \
     --var REGENOS_COLLECTIVE_DID:did:plc:mockscene \
     --var REGENOS_SERVICE_TOKEN:mock-token \
     --var AUTO_MEMBER_ON_SIGNIN:true

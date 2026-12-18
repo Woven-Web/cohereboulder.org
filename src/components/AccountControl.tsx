@@ -1,8 +1,8 @@
 import { displayHandle } from "@/lib/handles";
 // The "Sign in" / account control in the top navigation. Renders nothing
-// unless /api/config says the regenOS lane is on. Anonymous: a button that
-// opens the existing regenOS email sign-in (RegenosSignInPanel) in a dialog.
-// Signed in: the handle, with a small menu to sign out.
+// unless /api/config says the Techne/regenOS lane is on. Anonymous: a button
+// that opens TechneSignInPanel in a dialog. Signed in: the handle, with a small
+// menu to sign out.
 //
 // Anything else on the page can open the dialog with openSignInDialog()
 // (src/lib/signin.ts).
@@ -25,7 +25,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { RegenosSignInPanel } from "@/components/RegenosSignInPanel";
+import { TechneSignInPanel } from "@/components/TechneSignInPanel";
 import { useLanguage } from "@/contexts/LanguageContext";
 import { useAuthState, useInvalidateRegenosSession, writeSignedInHint } from "@/hooks/useRegenos";
 import { forgetSeatCache } from "@/lib/myEvents";
@@ -147,7 +147,7 @@ export function AccountControl({ variant = "desktop", onNavigate }: { variant?: 
             <DialogTitle className="px-5 sm:pl-0">{tr("nav.signInDialogTitle")}</DialogTitle>
             <DialogDescription>{tr("nav.signInDialogBody")}</DialogDescription>
           </DialogHeader>
-          <RegenosSignInPanel embedded initialEmail={prefill.email} returnTo={prefill.returnTo} />
+          <TechneSignInPanel embedded returnTo={prefill.returnTo} />
         </DialogContent>
       </Dialog>
     </>

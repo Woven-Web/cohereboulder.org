@@ -12,6 +12,7 @@ import { useCircleAccess } from "@/hooks/useCircleAccess";
 import { useLanguage } from "@/contexts/LanguageContext";
 import { fetchMemberProfileExtras, type ExtraKey } from "@/lib/api";
 import { EXTRA_KEYS, PEOPLE_EXTRAS_KEY, entryName, matchesSearch } from "@/lib/people";
+import { isScopeUnavailable } from "@/lib/regenos";
 
 export default function People() {
   return (
@@ -54,7 +55,8 @@ function PeopleView() {
   let body;
   if (access.directory.isLoading) body = <p className="small" role="status" style={{ padding: "2rem 0" }}>{tr("members.loading")}</p>;
   else if (access.directory.isError) {
-    body = <div className="gate"><p className="lede">{tr("members.loadError")}</p><button type="button" className="btn btn--line btn--sm" onClick={() => access.directory.refetch()}>{tr("members.retry")}</button></div>;
+    const scopeBlocked = isScopeUnavailable(access.directory.error);
+    body = <div className="gate"><p className="lede">{tr(scopeBlocked ? "members.scopeUnavailable" : "members.loadError")}</p>{!scopeBlocked && <button type="button" className="btn btn--line btn--sm" onClick={() => access.directory.refetch()}>{tr("members.retry")}</button>}</div>;
   } else if (!entries?.length) {
     body = (
       <div className="empty"><span className="empty__mark" aria-hidden="true" />

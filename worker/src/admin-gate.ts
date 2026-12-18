@@ -1,23 +1,23 @@
-// Who may use the admin portal: a regenOS user whose role in the COhere scene
+// Who may use the admin portal: a Techne user whose role in the COhere scene
 // is builder or higher. "Admins are users" — there is no separate admin
 // account to sign in to.
 //
-// The visitor's regenOS session arrives as the relayed `__Host-rs_` cookie
-// (worker/src/regenos-auth.ts). Two upstream reads decide the answer:
-//   * getSession (the visitor's own cookie, no bearer) → who they are;
+// The visitor's Techne sign-in arrives as COhere's httpOnly session cookie
+// (`__Host-cohere_techne` on https, `cohere_techne` on http). Two checks decide:
+//   * readTechneSession (COhere's D1 web + OAuth session) → who they are + verified email;
 //   * getSceneMembers (the site's service token, no cookie) → their role.
-// The result is cached in KV for 60 seconds, keyed by a hash of the cookie, so
-// a page that fires a dozen API calls asks regenOS once — and a revoked role
-// or expired session stops working in about one to two minutes (KV is
-// eventually consistent, so another edge can serve the entry a little past expiry).
+// The result is cached in KV for 60 seconds, keyed by the session hash, so
+// a page that fires a dozen API calls checks once — and a revoked role or
+// expired session stops working in about one to two minutes (sign-out clears
+// the KV entry immediately).
 //
-// The old email-code login survives behind ADMIN_EMAIL_LOGIN="true" for one
-// release, as a rollback. Anything but that exact string leaves a
-// `cohere_session` cookie worthless.
+// The old email-code login survives behind ADMIN_EMAIL_LOGIN="true" as a
+// rollback. Anything but that exact string leaves `cohere_session` worthless.
 
-import { currentSession, sha256, type AuthEnv, type Session } from "./auth";
-import { readVerifiedSessionEmail, relayableCookies, type RegenosAuthEnv } from "./regenos-auth";
+import { currentSession, type AuthEnv, type Session } from "./auth";
+import { type RegenosAuthEnv } from "./regenos-auth";
 import { fetchRoster, type RegenosServiceEnv } from "./regenos-service";
+import { readTechneSession, sessionCookieHash } from "./techne-oauth";
 
 export interface AdminGateEnv extends AuthEnv, RegenosAuthEnv, RegenosServiceEnv {
   /** Rollback switch for the retired email-code login. Only "true" enables it. */
@@ -33,7 +33,6 @@ const ROLE_RANK: Record<string, number> = { member: 10, builder: 20, facilitator
 
 /** Short on purpose: it bounds how long a revoked role or ended session keeps working. */
 const CACHE_TTL_SECONDS = 60;
-const UPSTREAM_TIMEOUT_MS = 8_000;
 
 export type AdminAccess =
   | { state: "organizer"; session: Session }
@@ -56,44 +55,22 @@ interface Resolved {
   contactEmail: string | null;
 }
 
-async function fetchSession(base: string, request: Request, cookie: string): Promise<{ did: string; handle: string | null } | null> {
-  const headers = new Headers({ Accept: "application/json", Cookie: cookie });
-  for (const name of ["Origin", "Sec-Fetch-Site"]) {
-    const value = request.headers.get(name);
-    if (value) headers.set(name, value);
-  }
-  const response = await fetch(`${base}/xrpc/social.scenius.getSession`, {
-    headers,
-    redirect: "manual",
-    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-  });
-  if (!response.ok) throw new Error("getSession unavailable");
-  const data = (await response.json()) as { did?: unknown; handle?: unknown };
-  if (typeof data.did !== "string" || !data.did.startsWith("did:")) return null;
-  return { did: data.did, handle: typeof data.handle === "string" ? data.handle : null };
-}
+/** null means "nobody is signed in"; a throw means "couldn't check role". */
+async function resolveFromTechne(env: AdminGateEnv, request: Request): Promise<Resolved | null> {
+  const who = await readTechneSession(request, env);
+  if (!who) return null;
 
-/** null means "regenOS says nobody is signed in"; a throw means "couldn't find out". */
-async function resolveFromRegenos(env: AdminGateEnv, request: Request, cookie: string): Promise<Resolved | null> {
   const base = env.REGENOS_BASE_URL?.trim().replace(/\/+$/, "");
   const scene = env.REGENOS_COLLECTIVE_DID?.trim();
   const token = env.REGENOS_SERVICE_TOKEN?.trim();
-  if (!base || !scene || !token) throw new Error("regenOS is not configured");
-
-  const who = await fetchSession(base, request, cookie);
-  if (!who) return null;
+  if (!base || !scene || !token) throw new Error("scene roster is not configured");
 
   const roster = await fetchRoster(base, token, scene);
   if (!roster.ok) throw new Error("roster unavailable");
   const member = (roster.data.members ?? []).find((m) => m?.did === who.did);
   const role = typeof member?.role === "string" ? member.role : null;
   const handle = who.handle ?? (typeof member?.handle === "string" ? member.handle : null);
-
-  // Only worth a mailbox lookup for people we're about to let in.
-  let contactEmail: string | null = null;
-  if ((ROLE_RANK[role ?? ""] ?? 0) >= BUILDER_RANK) {
-    contactEmail = await readVerifiedSessionEmail(request, env).catch(() => null);
-  }
+  const contactEmail = who.emailConfirmed && who.email ? who.email : null;
   return { did: who.did, handle, role, contactEmail };
 }
 
@@ -113,16 +90,16 @@ function sessionFor(resolved: Resolved, rank: number): Session {
 }
 
 export async function resolveAdminAccess(env: AdminGateEnv, request: Request): Promise<AdminAccess> {
-  const cookie = relayableCookies(request.headers.get("Cookie"));
   let resolved: Resolved | null | undefined;
-  if (cookie) {
-    const key = `orgsess:${await sha256(cookie)}`;
+  const hash = await sessionCookieHash(request);
+  if (hash) {
+    const key = `orgsess:${hash}`;
     const cached = await env.COHERE_AUTH.get(key);
     if (cached) {
       resolved = JSON.parse(cached) as Resolved;
     } else {
       try {
-        resolved = await resolveFromRegenos(env, request, cookie);
+        resolved = await resolveFromTechne(env, request);
       } catch {
         // Fail closed, and don't cache the failure: the next request retries.
         resolved = undefined;
@@ -136,7 +113,7 @@ export async function resolveAdminAccess(env: AdminGateEnv, request: Request): P
   }
 
   // Rollback path: the retired email-code session. Checked even for someone
-  // holding a below-builder regenOS session, or the rollback locks them out.
+  // holding a below-builder Techne session, or the rollback locks them out.
   if (emailLoginEnabled(env)) {
     const legacy = await currentSession(env, request);
     if (legacy) return { state: "organizer", session: { ...legacy, source: "email", rank: STEWARD_RANK } };
@@ -168,9 +145,9 @@ function plainPage(title: string, body: string): string {
 </main></body></html>`;
 }
 
-/** Signed in to regenOS, but below builder in the COhere scene. */
+/** Signed in with Techne, but below builder in the COhere scene. */
 export function notOrganizerPage(handle: string | null): string {
-  const who = handle ? `@${escapeHtml(handle)}` : "your regenOS account";
+  const who = handle ? `@${escapeHtml(handle)}` : "your Techne account";
   return plainPage(
     "Organizers only",
     `<p>You're signed in as ${who}, but you're not an organizer of COhere's scene. Ask a steward to give you the builder role.</p>`,

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { signInBrowser } from './lib/e2e-auth.mjs';
 
 // Shared by the registration/sign-in lane; session belongs to the local mock.
 export async function checkInstallInvite(browser, target) {
@@ -8,7 +9,7 @@ export async function checkInstallInvite(browser, target) {
     serviceWorkers: 'block',
   });
   try {
-    await context.addCookies([{ name: '__Host-rs_session', value: 'sess-member', domain: '127.0.0.1', path: '/', secure: true, httpOnly: true, sameSite: 'Lax' }]);
+    await signInBrowser(context, target, 'sess-member');
     const page = await context.newPage();
     const title = 'Add COhere to your home screen';
     await page.goto(target + '/?look=ecology');

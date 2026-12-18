@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("cloudflare:email", () => ({ EmailMessage: class {} }));
 vi.hoisted(() => { vi.stubGlobal("caches", { default: { delete: vi.fn() } }); });
 import { handleMe } from "./me";
+import { seedTechneSession, testD1, testKV } from "./test-d1";
 
 const BASE = "https://regenos.test";
 const roster: Record<string, { handle: string; role: string }> = {
@@ -10,42 +11,45 @@ const roster: Record<string, { handle: string; role: string }> = {
   "did:plc:bu": { handle: "rosa.mock.test", role: "builder" },
   "did:plc:me": { handle: "mel.mock.test", role: "member" },
 };
-const sessions: Record<string, { did: string; handle: string } | null> = {
-  st: { did: "did:plc:st", handle: "sam.mock.test" },
-  bu: { did: "did:plc:bu", handle: "rosa.mock.test" },
-  me: { did: "did:plc:me", handle: "mel.mock.test" },
-  gone: null,
-};
 
 function fakeRegenos(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
   const headers = new Headers(init?.headers);
   const reply = (data: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify(data), { status }));
   const nsid = url.pathname.replace("/xrpc/", "");
-  const rs = /__Host-rs_session=([^;]+)/.exec(headers.get("Cookie") ?? "")?.[1];
-  if (nsid === "social.scenius.getSession") {
-    const s = rs ? sessions[rs] : null;
-    return reply(s ? { ...s, kind: "user" } : {});
-  }
   if (nsid === "social.scenius.getSceneMembers") {
     if (headers.get("Authorization") !== "Bearer svc") return reply({ error: "NotAuthorized" }, 403);
     return reply({ members: Object.entries(roster).map(([did, m]) => ({ did, kind: "person", ...m })) });
   }
-  if (nsid === "social.scenius.getMyContactPref") return reply({ channels: [] });
   return reply({ error: "NotFound" }, 404);
 }
 
-const kv = () => {
-  const store = new Map<string, string>();
-  return { get: async (k: string) => store.get(k) ?? null, put: async (k: string, v: string) => void store.set(k, v), delete: async (k: string) => void store.delete(k) };
-};
+let db: ReturnType<typeof testD1>;
+let cookies: Record<string, string>;
+
 const env = () =>
-  ({ COHERE_AUTH: kv(), cohere: {}, REGENOS_BASE_URL: BASE, REGENOS_LOGIN_ENABLED: "true", REGENOS_COLLECTIVE_DID: "did:plc:scene", REGENOS_SERVICE_TOKEN: "svc" }) as unknown as Parameters<typeof handleMe>[0];
+  ({
+    COHERE_AUTH: testKV(),
+    cohere: db,
+    REGENOS_BASE_URL: BASE,
+    REGENOS_LOGIN_ENABLED: "true",
+    REGENOS_COLLECTIVE_DID: "did:plc:scene",
+    REGENOS_SERVICE_TOKEN: "svc",
+  }) as unknown as Parameters<typeof handleMe>[0];
 const ask = (cookie?: string, method = "GET") =>
   handleMe(env(), new Request("https://cohereboulder.org/api/me", { method, headers: cookie ? { Cookie: cookie } : {} }));
-const rs = (v: string) => `__Host-rs_session=${v}`;
+const rs = (v: string) => cookies[v] ?? "__Host-cohere_techne=expired-token-000000000000000000000000";
 
-beforeEach(() => void vi.stubGlobal("fetch", vi.fn(fakeRegenos)));
+beforeEach(async () => {
+  db = testD1(["../schema.sql"]);
+  cookies = {
+    st: await seedTechneSession(db, { did: "did:plc:st", handle: "sam.mock.test" }),
+    bu: await seedTechneSession(db, { did: "did:plc:bu", handle: "rosa.mock.test" }),
+    me: await seedTechneSession(db, { did: "did:plc:me", handle: "mel.mock.test" }),
+    gone: await seedTechneSession(db, { did: "did:plc:gone", handle: "gone.mock.test", expiresAt: "2020-01-01T00:00:00Z" }),
+  };
+  vi.stubGlobal("fetch", vi.fn(fakeRegenos));
+});
 afterEach(() => vi.unstubAllGlobals());
 
 describe("GET /api/me", () => {
@@ -74,7 +78,7 @@ describe("GET /api/me", () => {
     expect((await ask(rs("st"), "POST")).status).toBe(405);
   });
 
-  it("fails closed (signed out) when regenOS is unreachable", async () => {
+  it("fails closed (signed out) when scene roster is unreachable", async () => {
     vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new Error("down"))));
     expect(await (await ask(rs("st"))).json()).toEqual({ signedIn: false, handle: null, organizer: false, steward: false });
   });
