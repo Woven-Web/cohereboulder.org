@@ -33,9 +33,10 @@ const failures = [];
 
 // Sign-in pages: ask the deployment which mode it is in instead of accepting
 // either rendering, so a blank page or the wrong mode still fails.
-//   login on  (production): /login is the handle step; signed-out /admin
-//     redirects to /login?returnTo=/admin and shows the sign-in panel.
-//   login off (staging): /admin is the Worker's plain 503 "Sign-in isn't
+//   login on  (production & staging): /login shows the Sign in with Techne
+//     panel; signed-out /admin redirects to /login?returnTo=/admin and shows
+//     the same sign-in panel.
+//   login off: /admin is the Worker's plain 503 "Sign-in isn't
 //     available" page, and /login redirects there. This is the only page
 //     allowed a non-2xx status.
 try {
@@ -46,8 +47,8 @@ try {
   console.log(`info  regenOS sign-in is ${regenosLoginEnabled ? "on" : "off"} (from /api/config)`);
   if (regenosLoginEnabled) {
     PAGES.push(
-      { path: "/login", expect: "Choose your handle", finalPath: "/login" },
-      { path: "/admin", expect: "Sign in or join COhere", finalPath: "/login" },
+      { path: "/login", expect: "Sign in with Techne", finalPath: "/login" },
+      { path: "/admin", expect: "Sign in with Techne", finalPath: "/login" },
     );
   } else {
     PAGES.push(
