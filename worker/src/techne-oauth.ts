@@ -29,6 +29,7 @@ const NONCE_KEEP = 3;
 const MAX_HANDBACKS = 2;
 const UPSTREAM_TIMEOUT_MS = 8_000;
 const REVOKE_TIMEOUT_MS = 3_000;
+const MIN_RETRY_BUDGET_MS = 2_000;
 const REFRESH_LEEWAY_MS = 60_000;
 
 export interface TechneOAuthEnv {
@@ -510,6 +511,8 @@ async function dpopFormPost(
   env: TechneOAuthEnv,
   issuer: string,
   clientId: string,
+  /** Absolute epoch ms both token calls (with the nonce retry) must finish by. */
+  deadline?: number,
 ): Promise<{ res: Response; body: Record<string, unknown>; dpopNonce: string | null }> {
   const key = parseClientKey(env);
   let nonce = initialNonce;
@@ -530,7 +533,9 @@ async function dpopFormPost(
       },
       body: form.toString(),
       redirect: "manual",
-      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      signal: AbortSignal.timeout(
+        deadline === undefined ? UPSTREAM_TIMEOUT_MS : Math.max(1, Math.min(UPSTREAM_TIMEOUT_MS, deadline - Date.now())),
+      ),
     });
     if (res.status >= 300 && res.status < 400) throw new Error("unexpected redirect from token/PAR endpoint");
     const nextNonce = res.headers.get("dpop-nonce") || nonce;
@@ -543,7 +548,10 @@ async function dpopFormPost(
     !first.res.ok &&
     (first.body.error === "use_dpop_nonce" || first.res.headers.get("www-authenticate")?.includes("use_dpop_nonce")) &&
     first.nextNonce &&
-    first.nextNonce !== nonce
+    first.nextNonce !== nonce &&
+    // A refresh POST sent with almost no time left could rotate the token server-side and be aborted
+    // before we store the answer; better to fail now with the old token still valid.
+    (deadline === undefined || deadline - Date.now() >= MIN_RETRY_BUDGET_MS)
   ) {
     nonce = first.nextNonce;
     first = await attempt();
@@ -1168,7 +1176,28 @@ export async function signOutTechneSession(request: Request, env: TechneOAuthEnv
 
 // ------------------------------------------------------------------ single-flight refresh + PDS fetch
 
-const refreshInFlight = new Map<string, Promise<OAuthSessionRow | null>>();
+/** The stored row itself can't be used (no point retrying; a fresh sign-in replaces it). */
+class UnusableSession extends Error {}
+/** SyntaxError: the stored DPoP key no longer parses. */
+const isUnusable = (err: unknown) => err instanceof SyntaxError || err instanceof UnusableSession;
+
+// Only an explicit OAuth scope refusal counts: the PDS answers a missing `rpc:`/`repo:` scope with
+// 403 ScopeMissingError (@atproto/oauth-scopes). A plain NotAuthorized/Forbidden is a real denial
+// and must pass through untouched (never upgraded to the service token, never called a scope problem).
+/** Upstream error codes that mean "this token lacks the scope", not "this token is dead". */
+export const SCOPE_REFUSAL_CODES = new Set(["ScopeMissingError", "InsufficientScope", "InvalidScope", "insufficient_scope"]);
+
+export type PdsSessionFetchFailureReason = "session_gone" | "unavailable";
+
+export type PdsSessionFetchResult =
+  | { ok: true; response: Response }
+  | { ok: false; reason: PdsSessionFetchFailureReason };
+
+type RefreshResult =
+  | { ok: true; session: OAuthSessionRow }
+  | { ok: false; reason: PdsSessionFetchFailureReason };
+
+const refreshInFlight = new Map<string, Promise<RefreshResult>>();
 
 async function loadOAuthSession(db: D1Database, did: string): Promise<OAuthSessionRow | null> {
   try {
@@ -1179,26 +1208,51 @@ async function loadOAuthSession(db: D1Database, did: string): Promise<OAuthSessi
   }
 }
 
-const REFRESH_LOCK_MS = 20_000;
-// The claim holder can take two token calls of UPSTREAM_TIMEOUT_MS each (with the DPoP nonce retry).
-const REFRESH_WAIT_MS = 2 * UPSTREAM_TIMEOUT_MS + 1_000;
+const REFRESH_LOCK_MS = 12_000;
+// The claim holder's token calls (nonce retry included) must finish this long before its lock lapses,
+// so a second isolate can never claim and spend the same refresh token.
+const REFRESH_CALL_BUDGET_MS = REFRESH_LOCK_MS - 2_000;
+// Cap waiter hang time when a claim-holding isolate stalls or dies; callers see "unavailable", never "sign in again".
+const REFRESH_WAIT_MS = 8_000;
 const REFRESH_POLL_MS = 200;
 
+function isAccessTokenUnexpired(row: OAuthSessionRow, leewayMs = 0): boolean {
+  if (!row.expires_at) return true;
+  const expiresMs = Date.parse(row.expires_at);
+  return Number.isFinite(expiresMs) && expiresMs > Date.now() + leewayMs;
+}
+
 /**
- * Wait for the isolate holding the refresh claim to finish. Its success shows as new tokens (the
- * server may hand back the same refresh token, so the access token counts too); its failure as a
- * released claim with the old tokens. null if it never finishes, or failed.
+ * Wait for the isolate holding the refresh claim to finish. Its success shows as a fresh access
+ * token (even if the refresh token stayed the same or became NULL via re-sign-in) or a rotated
+ * refresh token; a deleted row means the grant is gone; a released lock or timeout is transient.
  */
-async function awaitOtherRefresh(db: D1Database, did: string, spent: OAuthSessionRow): Promise<OAuthSessionRow | null> {
+async function awaitOtherRefresh(db: D1Database, did: string, spent: OAuthSessionRow): Promise<RefreshResult> {
   const deadline = Date.now() + REFRESH_WAIT_MS;
   while (Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, REFRESH_POLL_MS));
-    const row = await loadOAuthSession(db, did).catch(() => null);
-    if (!row) return null;
-    if (row.refresh_token !== spent.refresh_token || row.access_token !== spent.access_token) return row;
-    if (!row.refresh_lock_until) return null;
+    const remaining = deadline - Date.now();
+    await new Promise((resolve) => setTimeout(resolve, Math.min(REFRESH_POLL_MS, Math.max(1, remaining))));
+    let row: OAuthSessionRow | null;
+    try {
+      row = await loadOAuthSession(db, did);
+    } catch {
+      // Transient D1 read error: retry on the next tick instead of immediately failing the wait.
+      continue;
+    }
+    if (!row) return { ok: false, reason: "session_gone" };
+    if (row.access_token !== spent.access_token && isAccessTokenUnexpired(row)) {
+      return { ok: true, session: row };
+    }
+    if (row.refresh_token && row.refresh_token !== spent.refresh_token) {
+      return { ok: true, session: row };
+    }
+    if (!row.refresh_lock_until) {
+      return { ok: false, reason: row.refresh_token ? "unavailable" : "session_gone" };
+    }
+    // The holder died with the lock held and it has now lapsed: stop waiting; the next request claims it.
+    if (Date.parse(row.refresh_lock_until) <= Date.now()) return { ok: false, reason: "unavailable" };
   }
-  return null;
+  return { ok: false, reason: "unavailable" };
 }
 
 /**
@@ -1206,29 +1260,42 @@ async function awaitOtherRefresh(db: D1Database, did: string, spent: OAuthSessio
  * spends the refresh token; everyone else waits for the winner's write. The session is forgotten only
  * when the token endpoint says the grant is dead (invalid_grant) to the claim holder.
  */
-async function refreshOAuthSession(env: TechneOAuthEnv, session: OAuthSessionRow, origin: string): Promise<OAuthSessionRow | null> {
+async function refreshOAuthSession(env: TechneOAuthEnv, session: OAuthSessionRow, origin: string): Promise<RefreshResult> {
   const existing = refreshInFlight.get(session.did);
   if (existing) return existing;
 
-  const work = (async (): Promise<OAuthSessionRow | null> => {
+  const work = (async (): Promise<RefreshResult> => {
     const db = env.cohere;
-    if (!db || !session.refresh_token) return null;
-    // Re-read in case another worker isolate already rotated the refresh token.
-    const latest = await loadOAuthSession(db, session.did);
-    if (!latest || !latest.refresh_token) return null;
-    if (latest.access_token !== session.access_token && latest.expires_at && Date.parse(latest.expires_at) > Date.now() + REFRESH_LEEWAY_MS) {
-      return latest;
+    if (!db) return { ok: false, reason: "unavailable" };
+    // Re-read in case another worker isolate already rotated the token or a re-sign-in replaced the row.
+    let latest: OAuthSessionRow | null;
+    try {
+      latest = await loadOAuthSession(db, session.did);
+    } catch {
+      return { ok: false, reason: "unavailable" };
     }
+    if (!latest) return { ok: false, reason: "session_gone" };
+    // Check whether a fresh access_token already replaced `session.access_token` BEFORE giving up on
+    // `!latest.refresh_token` (a concurrent re-sign-in may omit refresh_token).
+    if (latest.access_token !== session.access_token && isAccessTokenUnexpired(latest, REFRESH_LEEWAY_MS)) {
+      return { ok: true, session: latest };
+    }
+    if (!latest.refresh_token) return { ok: false, reason: "session_gone" };
     const spent = latest.refresh_token;
 
     const nowMs = Date.now();
-    const claim = await db
-      .prepare(
-        `UPDATE techne_oauth_sessions SET refresh_lock_until = ?3
-         WHERE did = ?1 AND refresh_token = ?2 AND (refresh_lock_until IS NULL OR refresh_lock_until <= ?4)`,
-      )
-      .bind(session.did, spent, new Date(nowMs + REFRESH_LOCK_MS).toISOString(), new Date(nowMs).toISOString())
-      .run();
+    let claim: D1Result<Record<string, unknown>>;
+    try {
+      claim = await db
+        .prepare(
+          `UPDATE techne_oauth_sessions SET refresh_lock_until = ?3
+           WHERE did = ?1 AND refresh_token = ?2 AND (refresh_lock_until IS NULL OR refresh_lock_until <= ?4)`,
+        )
+        .bind(session.did, spent, new Date(nowMs + REFRESH_LOCK_MS).toISOString(), new Date(nowMs).toISOString())
+        .run();
+    } catch {
+      return { ok: false, reason: "unavailable" };
+    }
     if (!claim.meta?.changes) return awaitOtherRefresh(db, session.did, latest);
 
     const release = () =>
@@ -1243,7 +1310,7 @@ async function refreshOAuthSession(env: TechneOAuthEnv, session: OAuthSessionRow
       dpopJwk = JSON.parse(latest.dpop_jwk) as JsonWebKey;
     } catch {
       await release();
-      return null;
+      return { ok: false, reason: "session_gone" };
     }
     const clientId = `${origin}/techne/client-metadata.json`;
     const params = new URLSearchParams({
@@ -1253,30 +1320,56 @@ async function refreshOAuthSession(env: TechneOAuthEnv, session: OAuthSessionRow
     });
     let refreshed: Awaited<ReturnType<typeof dpopFormPost>>;
     try {
-      refreshed = await dpopFormPost(latest.token_endpoint, params, dpopJwk, latest.dpop_nonce, env, latest.issuer, clientId);
+      refreshed = await dpopFormPost(
+        latest.token_endpoint,
+        params,
+        dpopJwk,
+        latest.dpop_nonce,
+        env,
+        latest.issuer,
+        clientId,
+        nowMs + REFRESH_CALL_BUDGET_MS,
+      );
     } catch {
       await release();
-      return null;
+      return { ok: false, reason: "unavailable" };
     }
     if (!refreshed.res.ok || typeof refreshed.body.access_token !== "string") {
       if (refreshed.body.error === "invalid_grant") {
         // The grant is dead (revoked or expired): forget it, but only if nobody replaced it meanwhile.
-        const gone = await db
-          .prepare("DELETE FROM techne_oauth_sessions WHERE did = ?1 AND refresh_token = ?2 RETURNING did")
-          .bind(session.did, spent)
-          .first<{ did: string }>()
-          .catch(() => null);
+        let gone: { did: string } | null = null;
+        try {
+          gone = await db
+            .prepare("DELETE FROM techne_oauth_sessions WHERE did = ?1 AND refresh_token = ?2 RETURNING did")
+            .bind(session.did, spent)
+            .first<{ did: string }>();
+        } catch {
+          await release();
+          return { ok: false, reason: "unavailable" };
+        }
         if (gone) {
           await db.prepare("DELETE FROM techne_web_sessions WHERE did = ?1").bind(session.did).run().catch(() => {});
-          return null;
+          return { ok: false, reason: "session_gone" };
         }
-        // A fresh sign-in replaced the row while we refreshed: its tokens are good.
-        const replaced = await loadOAuthSession(db, session.did).catch(() => null);
-        return replaced && replaced.refresh_token !== spent ? replaced : null;
+        // A fresh sign-in replaced the row while we refreshed: its tokens may be good (even without a refresh_token).
+        let replaced: OAuthSessionRow | null;
+        try {
+          replaced = await loadOAuthSession(db, session.did);
+        } catch {
+          return { ok: false, reason: "unavailable" };
+        }
+        if (!replaced) return { ok: false, reason: "session_gone" };
+        if (
+          (replaced.access_token !== latest.access_token && isAccessTokenUnexpired(replaced)) ||
+          (replaced.refresh_token && replaced.refresh_token !== spent)
+        ) {
+          return { ok: true, session: replaced };
+        }
+        return { ok: false, reason: "session_gone" };
       } else {
         await release();
       }
-      return null;
+      return { ok: false, reason: "unavailable" };
     }
 
     const nextAccess = refreshed.body.access_token;
@@ -1292,15 +1385,24 @@ async function refreshOAuthSession(env: TechneOAuthEnv, session: OAuthSessionRow
          WHERE did = ?1 AND refresh_token = ?7`,
       )
       .bind(session.did, nextAccess, nextRefresh, nextExpires, refreshed.dpopNonce, updatedAt, spent)
-      .run();
+      .run()
+      .catch(async (err: unknown) => {
+        // This request can still use the new tokens, but the row keeps the spent refresh token: the
+        // next refresh will get invalid_grant and sign the person out. Leave a trace and free the lock.
+        console.warn("[techne] storing refreshed tokens failed:", err instanceof Error ? err.message : "error");
+        await release();
+      });
 
     return {
-      ...latest,
-      access_token: nextAccess,
-      refresh_token: nextRefresh,
-      expires_at: nextExpires,
-      dpop_nonce: refreshed.dpopNonce,
-      refresh_lock_until: null,
+      ok: true,
+      session: {
+        ...latest,
+        access_token: nextAccess,
+        refresh_token: nextRefresh,
+        expires_at: nextExpires,
+        dpop_nonce: refreshed.dpopNonce,
+        refresh_lock_until: null,
+      },
     };
   })();
 
@@ -1323,25 +1425,37 @@ export async function pdsSessionFetch(
     proxy?: string;
     origin?: string;
   } = {},
-): Promise<Response | null> {
+): Promise<PdsSessionFetchResult> {
   const db = env.cohere;
-  if (!db) return null;
-  let session = await loadOAuthSession(db, did);
-  if (!session) return null;
+  if (!db) return { ok: false, reason: "unavailable" };
+  let session: OAuthSessionRow | null;
+  try {
+    session = await loadOAuthSession(db, did);
+  } catch {
+    return { ok: false, reason: "unavailable" };
+  }
+  if (!session) return { ok: false, reason: "session_gone" };
 
   const origin = (opts.origin || env.PUBLIC_BASE_URL || "https://cohereboulder.org").replace(/\/+$/, "");
 
-  // Proactively refresh if expiring soon.
+  const suffix = pathAndQuery.startsWith("/") ? pathAndQuery : `/${pathAndQuery}`;
+  // Don't spend a refresh token on a PDS we won't call; a fresh sign-in replaces the row.
+  if (!isAllowedUpstreamUrl(`${session.pds_url}${suffix}`, env)) return { ok: false, reason: "session_gone" };
+
+  // Proactively refresh if expiring soon. One refresh per request: a second could spend a refresh
+  // token whose successor we failed to store.
+  let refreshedHere = false;
   if (session.expires_at && Date.parse(session.expires_at) <= Date.now() + REFRESH_LEEWAY_MS && session.refresh_token) {
     const refreshed = await refreshOAuthSession(env, session, origin);
-    if (refreshed) session = refreshed;
-    else return null;
+    if (!refreshed.ok) return refreshed;
+    session = refreshed.session;
+    refreshedHere = true;
   }
 
-  const endpoint = `${session.pds_url}${pathAndQuery.startsWith("/") ? pathAndQuery : `/${pathAndQuery}`}`;
-  if (!isAllowedUpstreamUrl(endpoint, env)) return null;
-
   const runOnce = async (s: OAuthSessionRow, nonce: string | null) => {
+    const endpoint = `${s.pds_url}${suffix}`;
+    // A stored PDS we may no longer call can't be fixed by waiting; a fresh sign-in replaces the row.
+    if (!isAllowedUpstreamUrl(endpoint, env)) throw new UnusableSession("disallowed upstream url");
     const dpopJwk = JSON.parse(s.dpop_jwk) as JsonWebKey;
     const dpop = await makeDpopProof(dpopJwk, method, endpoint, { nonce, accessToken: s.access_token });
     const headers = new Headers({
@@ -1387,17 +1501,56 @@ export async function pdsSessionFetch(
   try {
     res = await runWithNonceRetry(session);
   } catch (err) {
-    if (err instanceof SyntaxError) return null; // unreadable stored DPoP key
-    throw err;
+    if (isUnusable(err)) return { ok: false, reason: "session_gone" }; // unreadable DPoP key or disallowed PDS
+    return { ok: false, reason: "unavailable" };
   }
 
-  // Retry once after refreshing an expired access token.
-  if (res.status === 401 && session.refresh_token) {
-    const refreshed = await refreshOAuthSession(env, session, origin);
-    if (refreshed) res = await runWithNonceRetry(refreshed);
+  // A scope refusal is not an expired token: hand it back untouched so the caller can decide (the
+  // event-write path falls back to the site's service token).
+  if (res.status === 401) {
+    const err = (await res.clone().json().catch(() => ({}))) as { error?: unknown };
+    if (typeof err.error === "string" && SCOPE_REFUSAL_CODES.has(err.error)) return { ok: true, response: res };
   }
 
-  return res;
+  // Retry once after refreshing an expired access token or picking up a concurrent re-sign-in.
+  if (res.status === 401 && !refreshedHere) {
+    if (session.refresh_token) {
+      const refreshed = await refreshOAuthSession(env, session, origin);
+      if (!refreshed.ok) return refreshed;
+      try {
+        res = await runWithNonceRetry(refreshed.session);
+      } catch (err) {
+        if (isUnusable(err)) return { ok: false, reason: "session_gone" };
+        return { ok: false, reason: "unavailable" };
+      }
+    } else {
+      let latest: OAuthSessionRow | null;
+      try {
+        latest = await loadOAuthSession(db, did);
+      } catch {
+        return { ok: false, reason: "unavailable" };
+      }
+      if (latest && latest.access_token !== session.access_token && isAccessTokenUnexpired(latest)) {
+        try {
+          res = await runWithNonceRetry(latest);
+        } catch (err) {
+          if (isUnusable(err)) return { ok: false, reason: "session_gone" };
+          return { ok: false, reason: "unavailable" };
+        }
+      } else if (latest?.refresh_token) {
+        const refreshed = await refreshOAuthSession(env, latest, origin);
+        if (!refreshed.ok) return refreshed;
+        try {
+          res = await runWithNonceRetry(refreshed.session);
+        } catch (err) {
+          if (isUnusable(err)) return { ok: false, reason: "session_gone" };
+          return { ok: false, reason: "unavailable" };
+        }
+      }
+    }
+  }
+
+  return { ok: true, response: res };
 }
 
 // ------------------------------------------------------------------ router

@@ -41,8 +41,8 @@ cohereboulder.org ─→ Worker "cohere-signup"
         │                        jwks.json, signin, callback, signout; D1 sessions in
         │                        0017_techne_oauth.sql; worker/src/techne-oauth.ts)
         ├── /xrpc/:nsid          session/roster/RSVP/event/circle bridge — 404s unless
-        │                        REGENOS_LOGIN_ENABLED="true" (on in wrangler.jsonc;
-        │                        off in staging; the code default if unset is off)
+        │                        REGENOS_LOGIN_ENABLED="true" (on in wrangler.jsonc and
+        │                        wrangler.staging.jsonc; the code default if unset is off)
         ├── /api/submit/:slug    a submission + confirmation   (public)
         ├── /  (POST)            legacy email-only capture     (public)
         ├── /unsubscribe         opt-out page, POST-confirmed  (public)
@@ -484,11 +484,11 @@ Staging has its own D1 `cohere-staging` and its own SIGNUPS/COHERE_AUTH KV
 namespaces. It has no custom domains, email binding, Resend secret, scheduled
 jobs, or `REGENOS_SERVICE_TOKEN`. All email is disabled (including Uni's
 sign-in email); admin calendar writes are unavailable. Calendar reads remain
-anonymous against the real COhere scene. regenOS login is **off** because the
-staging origin has not been confirmed in regenOS `ALLOWED_APP_ORIGINS`.
-Do not enable it until that origin is approved upstream. For organizer review
-that needs admin access, Uni will need a staging-only session bootstrap or a
-separate change enforcing an email allowlist before enabling a mail transport.
+anonymous against the real COhere scene. Sign in with Techne is **on**
+(`"REGENOS_LOGIN_ENABLED": "true"`): ATProto OAuth authenticates via staging's
+hosted `/techne/client-metadata.json` and requires no upstream
+`ALLOWED_APP_ORIGINS` entry. `"AUTO_MEMBER_ON_SIGNIN"` stays `"false"`, and
+staging keeps no mail transport, secrets, or cron.
 
 Bootstrap recorded 2026-10-07:
 - Loaded `worker/schema.sql` into the new staging database.
@@ -520,9 +520,9 @@ return 200 and the API is same-origin.
   `REGENOS_COLLECTIVE_DID` points at the COhere Boulder scene
   (`did:plc:w54s52ycbw5lreyhlzexredb`, minted 2026-08-30). Smoke-test locally
   with `npx wrangler dev --var REGENOS_COLLECTIVE_DID:<scene did>`.
-- **Sign in with Techne (ATProto OAuth 2.1) is LIVE in production config.**
-  `wrangler.jsonc` sets `REGENOS_LOGIN_ENABLED` to `"true"` (staging sets
-  `"false"`, and an unset var also means off, with `/techne/*` and `/xrpc/*`
+- **Sign in with Techne (ATProto OAuth 2.1) is LIVE in production and staging config.**
+  Both `wrangler.jsonc` and `wrangler.staging.jsonc` set `REGENOS_LOGIN_ENABLED`
+  to `"true"` (an unset var or `"false"` keeps `/techne/*` and `/xrpc/*`
   answering 404). Every sign-in surface uses the single Techne OAuth door
   (`/techne/signin` → `pds.techne.town` → `/techne/callback`), storing tokens in
   D1 (`0017_techne_oauth.sql`) and issuing COhere's httpOnly cookie

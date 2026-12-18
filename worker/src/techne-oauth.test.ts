@@ -181,6 +181,10 @@ function createMockPds() {
       }
       return Response.json({ records: [{ uri: `at://${DID}/community.lexicon.calendar.rsvp/3k1`, value: { status: "community.lexicon.calendar.rsvp#going" } }] });
     }
+    if (url.pathname === "/xrpc/test.scopeRefused") {
+      seen.lastResourceAuth = headers.get("authorization");
+      return new Response(JSON.stringify({ error: "InsufficientScope" }), { status: 401 });
+    }
     if (url.pathname === "/xrpc/social.scenius.getSceneMembers") {
       return Response.json({ members: [] });
     }
@@ -440,8 +444,8 @@ describe("OAuth PAR + PKCE + DPoP + callback + issuer verification", () => {
       pdsSessionFetch(env, DID, "GET", "/xrpc/com.atproto.repo.listRecords?repo=" + DID),
       pdsSessionFetch(env, DID, "GET", "/xrpc/com.atproto.repo.listRecords?repo=" + DID),
     ]);
-    expect(r1?.status).toBe(200);
-    expect(r2?.status).toBe(200);
+    expect(r1.ok && r1.response.status).toBe(200);
+    expect(r2.ok && r2.response.status).toBe(200);
     expect(mock.seen.refreshCount).toBe(1);
     expect(mock.seen.lastResourceAuth).toBe("DPoP at-refreshed-1");
     const dpopPayload = decodeJwtPart(mock.seen.lastResourceDpop!, 1);
@@ -465,7 +469,7 @@ describe("OAuth PAR + PKCE + DPoP + callback + issuer verification", () => {
       return new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400, headers: { "Content-Type": "application/json" } });
     };
     const res = await pdsSessionFetch(env, DID, "GET", "/xrpc/com.atproto.repo.listRecords?repo=" + DID);
-    expect(res?.status).toBe(200);
+    expect(res.ok && res.response.status).toBe(200);
     expect(mock.seen.lastResourceAuth).toBe("DPoP at-other-isolate");
     const signedIn = await readTechneSession(new Request(`${ORIGIN}/`, { headers: { Cookie: sessionCookie } }), env);
     expect(signedIn?.did).toBe(DID);
@@ -487,7 +491,7 @@ describe("OAuth PAR + PKCE + DPoP + callback + issuer verification", () => {
         .run();
     }, 300);
     const res = await pdsSessionFetch(env, DID, "GET", "/xrpc/com.atproto.repo.listRecords?repo=" + DID);
-    expect(res?.status).toBe(200);
+    expect(res.ok && res.response.status).toBe(200);
     expect(mock.seen.refreshCount).toBe(0);
     expect(mock.seen.lastResourceAuth).toBe("DPoP at-winner");
   });
@@ -507,7 +511,7 @@ describe("OAuth PAR + PKCE + DPoP + callback + issuer verification", () => {
         .run();
     }, 300);
     const res = await pdsSessionFetch(env, DID, "GET", "/xrpc/com.atproto.repo.listRecords?repo=" + DID);
-    expect(res?.status).toBe(200);
+    expect(res.ok && res.response.status).toBe(200);
     expect(mock.seen.lastResourceAuth).toBe("DPoP at-same-rt");
   });
 
@@ -552,7 +556,286 @@ describe("OAuth PAR + PKCE + DPoP + callback + issuer verification", () => {
     await handleTechneOAuth(new Request(cbUrl, { headers: { Cookie: nonceCookie } }), env, cbUrl);
     mock.seen.refreshHook = async () =>
       new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400, headers: { "Content-Type": "application/json" } });
-    expect(await pdsSessionFetch(env, DID, "GET", "/xrpc/com.atproto.repo.listRecords?repo=" + DID)).toBeNull();
+    expect(await pdsSessionFetch(env, DID, "GET", "/xrpc/com.atproto.repo.listRecords?repo=" + DID)).toEqual({
+      ok: false,
+      reason: "session_gone",
+    });
     expect(await db.prepare("SELECT COUNT(*) AS n FROM techne_oauth_sessions").first<{ n: number }>()).toEqual({ n: 0 });
+  });
+
+  it("treats a transient token endpoint 503 during proactive refresh as unavailable and keeps the session intact", async () => {
+    const env = makeEnv();
+    mock.seen.accessToken = "at-expired";
+    mock.seen.expiresIn = -10;
+    const { nonceCookie, state } = await startSignIn(env, "returnTo=%2Fevents");
+    const cbUrl = new URL(`${ORIGIN}/techne/callback?code=auth-code-1&state=${encodeURIComponent(state)}&iss=${encodeURIComponent(PDS)}`);
+    await handleTechneOAuth(new Request(cbUrl, { headers: { Cookie: nonceCookie } }), env, cbUrl);
+    mock.seen.refreshHook = async () =>
+      new Response(JSON.stringify({ error: "temporarily_unavailable" }), { status: 503, headers: { "Content-Type": "application/json" } });
+
+    const res = await pdsSessionFetch(env, DID, "GET", "/xrpc/com.atproto.repo.listRecords?repo=" + DID);
+    expect(res).toEqual({ ok: false, reason: "unavailable" });
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM techne_oauth_sessions").first<{ n: number }>()).toEqual({ n: 1 });
+  });
+
+  it("hands a 401 scope refusal back untouched instead of refreshing (the caller may fall back to the service token)", async () => {
+    const env = makeEnv();
+    const { nonceCookie, state } = await startSignIn(env, "returnTo=%2Fevents");
+    const cbUrl = new URL(`${ORIGIN}/techne/callback?code=auth-code-1&state=${encodeURIComponent(state)}&iss=${encodeURIComponent(PDS)}`);
+    await handleTechneOAuth(new Request(cbUrl, { headers: { Cookie: nonceCookie } }), env, cbUrl);
+    // Were it to refresh, this transient failure would turn the scope refusal into "unavailable".
+    mock.seen.refreshHook = async () =>
+      new Response(JSON.stringify({ error: "server_error" }), { status: 503, headers: { "Content-Type": "application/json" } });
+
+    const res = await pdsSessionFetch(env, DID, "POST", "/xrpc/test.scopeRefused", { contentType: "application/json", body: "{}" });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.response.status).toBe(401);
+      expect(await res.response.json()).toEqual({ error: "InsufficientScope" });
+    }
+    expect(mock.seen.refreshCount).toBe(0);
+  });
+
+  it("asks for a fresh sign-in (not 'unavailable') when the stored PDS is no longer allowed", async () => {
+    const env = makeEnv();
+    const { nonceCookie, state } = await startSignIn(env, "returnTo=%2Fevents");
+    const cbUrl = new URL(`${ORIGIN}/techne/callback?code=auth-code-1&state=${encodeURIComponent(state)}&iss=${encodeURIComponent(PDS)}`);
+    await handleTechneOAuth(new Request(cbUrl, { headers: { Cookie: nonceCookie } }), env, cbUrl);
+    await db.prepare("UPDATE techne_oauth_sessions SET pds_url = 'http://10.0.0.1' WHERE did = ?1").bind(DID).run();
+
+    expect(await pdsSessionFetch(env, DID, "GET", "/xrpc/com.atproto.repo.listRecords?repo=" + DID)).toEqual({
+      ok: false,
+      reason: "session_gone",
+    });
+  });
+
+  it("treats a transient refresh failure after a resource 401 as unavailable instead of returning a stale 401", async () => {
+    const env = makeEnv();
+    mock.seen.accessToken = "at-expired";
+    mock.seen.expiresIn = 3600; // Not proactively expired, so resource call runs and returns 401.
+    const { nonceCookie, state } = await startSignIn(env, "returnTo=%2Fevents");
+    const cbUrl = new URL(`${ORIGIN}/techne/callback?code=auth-code-1&state=${encodeURIComponent(state)}&iss=${encodeURIComponent(PDS)}`);
+    await handleTechneOAuth(new Request(cbUrl, { headers: { Cookie: nonceCookie } }), env, cbUrl);
+    mock.seen.refreshHook = async () =>
+      new Response(JSON.stringify({ error: "server_error" }), { status: 503, headers: { "Content-Type": "application/json" } });
+
+    const res = await pdsSessionFetch(env, DID, "GET", "/xrpc/com.atproto.repo.listRecords?repo=" + DID);
+    expect(res).toEqual({ ok: false, reason: "unavailable" });
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM techne_oauth_sessions").first<{ n: number }>()).toEqual({ n: 1 });
+  });
+
+  it("uses a fresh access_token from a concurrent re-sign-in even when the new grant has no refresh_token", async () => {
+    const env = makeEnv();
+    mock.seen.accessToken = "at-expired";
+    mock.seen.expiresIn = 3600;
+    const { nonceCookie, state } = await startSignIn(env, "returnTo=%2Fevents");
+    const cbUrl = new URL(`${ORIGIN}/techne/callback?code=auth-code-1&state=${encodeURIComponent(state)}&iss=${encodeURIComponent(PDS)}`);
+    await handleTechneOAuth(new Request(cbUrl, { headers: { Cookie: nonceCookie } }), env, cbUrl);
+
+    // Intercept the initial 401 on listRecords to simulate a concurrent re-sign-in without a refresh_token.
+    const origFetch = mock.fetchMock.getMockImplementation()!;
+    let replacedOnce = false;
+    mock.fetchMock.mockImplementation(async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/xrpc/com.atproto.repo.listRecords" && !replacedOnce) {
+        replacedOnce = true;
+        await db
+          .prepare(
+            "UPDATE techne_oauth_sessions SET access_token = 'at-resigned-no-rt', refresh_token = NULL, expires_at = ?2, refresh_lock_until = NULL WHERE did = ?1",
+          )
+          .bind(DID, new Date(Date.now() + 3600_000).toISOString())
+          .run();
+      }
+      return origFetch(input, init);
+    });
+
+    const res = await pdsSessionFetch(env, DID, "GET", "/xrpc/com.atproto.repo.listRecords?repo=" + DID);
+    expect(res.ok).toBe(true);
+    if (res.ok) expect(res.response.status).toBe(200);
+    expect(mock.seen.refreshCount).toBe(0);
+    expect(mock.seen.lastResourceAuth).toBe("DPoP at-resigned-no-rt");
+  });
+
+  it("uses a concurrent re-sign-in without refresh_token when our in-flight refresh gets invalid_grant", async () => {
+    const env = makeEnv();
+    mock.seen.accessToken = "at-expired";
+    mock.seen.expiresIn = -10;
+    const { nonceCookie, state } = await startSignIn(env, "returnTo=%2Fevents");
+    const cbUrl = new URL(`${ORIGIN}/techne/callback?code=auth-code-1&state=${encodeURIComponent(state)}&iss=${encodeURIComponent(PDS)}`);
+    await handleTechneOAuth(new Request(cbUrl, { headers: { Cookie: nonceCookie } }), env, cbUrl);
+
+    mock.seen.refreshHook = async () => {
+      await db
+        .prepare(
+          "UPDATE techne_oauth_sessions SET access_token = 'at-resigned-mid-refresh', refresh_token = NULL, expires_at = ?2, refresh_lock_until = NULL WHERE did = ?1",
+        )
+        .bind(DID, new Date(Date.now() + 3600_000).toISOString())
+        .run();
+      return new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400, headers: { "Content-Type": "application/json" } });
+    };
+
+    const res = await pdsSessionFetch(env, DID, "GET", "/xrpc/com.atproto.repo.listRecords?repo=" + DID);
+    expect(res.ok).toBe(true);
+    if (res.ok) expect(res.response.status).toBe(200);
+    expect(mock.seen.lastResourceAuth).toBe("DPoP at-resigned-mid-refresh");
+  });
+
+  it("bounds the refresh lock TTL (~12s) and waiter timeout (~6-8s), returning unavailable on stale lock", async () => {
+    const env = makeEnv();
+    mock.seen.accessToken = "at-expired";
+    mock.seen.expiresIn = -10;
+    const { nonceCookie, state } = await startSignIn(env, "returnTo=%2Fevents");
+    const cbUrl = new URL(`${ORIGIN}/techne/callback?code=auth-code-1&state=${encodeURIComponent(state)}&iss=${encodeURIComponent(PDS)}`);
+    await handleTechneOAuth(new Request(cbUrl, { headers: { Cookie: nonceCookie } }), env, cbUrl);
+
+    // Check claim TTL written by refreshOAuthSession is bounded (~12s).
+    let observedLockDeltaMs = 0;
+    mock.seen.refreshHook = async () => {
+      const row = await db
+        .prepare("SELECT refresh_lock_until FROM techne_oauth_sessions WHERE did = ?1")
+        .bind(DID)
+        .first<{ refresh_lock_until: string | null }>();
+      observedLockDeltaMs = row?.refresh_lock_until ? Date.parse(row.refresh_lock_until) - Date.now() : 0;
+      return new Response(JSON.stringify({ error: "server_error" }), { status: 503, headers: { "Content-Type": "application/json" } });
+    };
+    await pdsSessionFetch(env, DID, "GET", "/xrpc/com.atproto.repo.listRecords?repo=" + DID);
+    expect(observedLockDeltaMs).toBeGreaterThan(0);
+    expect(observedLockDeltaMs).toBeLessThanOrEqual(12_500);
+
+    // Now simulate a dead isolate holding the refresh lock and verify the waiter caps within 8s.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      await db
+        .prepare("UPDATE techne_oauth_sessions SET refresh_lock_until = ?2 WHERE did = ?1")
+        .bind(DID, new Date(Date.now() + 12_000).toISOString())
+        .run();
+
+      let settled = false;
+      const pending = pdsSessionFetch(env, DID, "GET", "/xrpc/com.atproto.repo.listRecords?repo=" + DID).then((result) => {
+        settled = true;
+        return result;
+      });
+      await vi.advanceTimersByTimeAsync(8_500);
+      expect(settled).toBe(true);
+      expect(await pending).toEqual({ ok: false, reason: "unavailable" });
+      expect(await db.prepare("SELECT COUNT(*) AS n FROM techne_oauth_sessions").first<{ n: number }>()).toEqual({ n: 1 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries after a transient D1 read error inside the refresh waiter instead of failing immediately", async () => {
+    const env = makeEnv();
+    mock.seen.accessToken = "at-expired";
+    mock.seen.expiresIn = -10;
+    const { nonceCookie, state } = await startSignIn(env, "returnTo=%2Fevents");
+    const cbUrl = new URL(`${ORIGIN}/techne/callback?code=auth-code-1&state=${encodeURIComponent(state)}&iss=${encodeURIComponent(PDS)}`);
+    await handleTechneOAuth(new Request(cbUrl, { headers: { Cookie: nonceCookie } }), env, cbUrl);
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      await db
+        .prepare("UPDATE techne_oauth_sessions SET refresh_lock_until = ?2 WHERE did = ?1")
+        .bind(DID, new Date(Date.now() + 12_000).toISOString())
+        .run();
+
+      let selectCount = 0;
+      const flakyDb = {
+        ...db,
+        prepare(sql: string) {
+          const stmt = db.prepare(sql);
+          if (!sql.includes("SELECT * FROM techne_oauth_sessions")) return stmt;
+          return {
+            bind(...params: unknown[]) {
+              const bound = stmt.bind(...params);
+              return {
+                ...bound,
+                async first<T = Record<string, unknown>>() {
+                  selectCount += 1;
+                  // 1st SELECT is pdsSessionFetch, 2nd is refreshOAuthSession, 3rd is the 1st waiter tick!
+                  if (selectCount === 3) {
+                    throw new Error("D1_TRANSIENT_READ_ERROR");
+                  }
+                  if (selectCount === 4) {
+                    await db
+                      .prepare(
+                        "UPDATE techne_oauth_sessions SET access_token = 'at-after-d1-glitch', refresh_token = 'rt-after-d1-glitch', refresh_lock_until = NULL, expires_at = ?2 WHERE did = ?1",
+                      )
+                      .bind(DID, new Date(Date.now() + 3600_000).toISOString())
+                      .run();
+                  }
+                  return bound.first<T>();
+                },
+              };
+            },
+          };
+        },
+      };
+
+      const pending = pdsSessionFetch(
+        makeEnv({ cohere: flakyDb as unknown as D1Database }),
+        DID,
+        "GET",
+        "/xrpc/com.atproto.repo.listRecords?repo=" + DID,
+      );
+      await vi.advanceTimersByTimeAsync(600);
+      const res = await pending;
+      expect(res.ok).toBe(true);
+      if (res.ok) expect(res.response.status).toBe(200);
+      expect(mock.seen.lastResourceAuth).toBe("DPoP at-after-d1-glitch");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("surfaces unavailable (not session_gone) if every D1 read in the refresh waiter fails", async () => {
+    const env = makeEnv();
+    mock.seen.accessToken = "at-expired";
+    mock.seen.expiresIn = -10;
+    const { nonceCookie, state } = await startSignIn(env, "returnTo=%2Fevents");
+    const cbUrl = new URL(`${ORIGIN}/techne/callback?code=auth-code-1&state=${encodeURIComponent(state)}&iss=${encodeURIComponent(PDS)}`);
+    await handleTechneOAuth(new Request(cbUrl, { headers: { Cookie: nonceCookie } }), env, cbUrl);
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      await db
+        .prepare("UPDATE techne_oauth_sessions SET refresh_lock_until = ?2 WHERE did = ?1")
+        .bind(DID, new Date(Date.now() + 12_000).toISOString())
+        .run();
+
+      let selectCount = 0;
+      const alwaysFlakyWaiterDb = {
+        ...db,
+        prepare(sql: string) {
+          const stmt = db.prepare(sql);
+          if (!sql.includes("SELECT * FROM techne_oauth_sessions")) return stmt;
+          return {
+            bind(...params: unknown[]) {
+              const bound = stmt.bind(...params);
+              return {
+                ...bound,
+                async first<T = Record<string, unknown>>() {
+                  selectCount += 1;
+                  if (selectCount >= 3) throw new Error("D1_TRANSIENT_READ_ERROR");
+                  return bound.first<T>();
+                },
+              };
+            },
+          };
+        },
+      };
+
+      const pending = pdsSessionFetch(
+        makeEnv({ cohere: alwaysFlakyWaiterDb as unknown as D1Database }),
+        DID,
+        "GET",
+        "/xrpc/com.atproto.repo.listRecords?repo=" + DID,
+      );
+      await vi.advanceTimersByTimeAsync(8_500);
+      expect(await pending).toEqual({ ok: false, reason: "unavailable" });
+      expect(await db.prepare("SELECT COUNT(*) AS n FROM techne_oauth_sessions").first<{ n: number }>()).toEqual({ n: 1 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

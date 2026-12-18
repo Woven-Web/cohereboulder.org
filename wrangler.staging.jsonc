@@ -44,7 +44,7 @@
     "REGENOS_PDS_URL": "https://pds.techne.town",
     // Only used while this equals REGENOS_COLLECTIVE_DID, which keeps local mock stacks off the real PDS.
     "REGENOS_PDS_DID": "did:plc:w54s52ycbw5lreyhlzexredb",
-    "REGENOS_LOGIN_ENABLED": "false",
+    "REGENOS_LOGIN_ENABLED": "true",
     "AUTO_MEMBER_ON_SIGNIN": "false"
   },
   "d1_databases": [

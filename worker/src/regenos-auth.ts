@@ -36,6 +36,8 @@ import {
   readTechneSession,
   readTechneSessionEmail,
   signOutTechneSession,
+  SCOPE_REFUSAL_CODES,
+  type PdsSessionFetchFailureReason,
   type TechneOAuthEnv,
 } from "./techne-oauth";
 
@@ -106,10 +108,7 @@ const STRIP_RESPONSE = new Set([
 ]);
 const STRIP_RESPONSE_PREFIX = "access-control-";
 
-// Only an explicit OAuth scope refusal counts: the PDS answers a missing `rpc:`/`repo:` scope with
-// 403 ScopeMissingError (@atproto/oauth-scopes). A plain NotAuthorized/Forbidden is a real denial
-// and must pass through untouched (never upgraded to the service token, never called a scope problem).
-const SCOPE_REFUSAL_CODES = new Set(["ScopeMissingError", "InsufficientScope", "InvalidScope", "insufficient_scope"]);
+// Scope refusals: SCOPE_REFUSAL_CODES in techne-oauth.ts says which upstream answers count.
 
 function json(data: unknown, status: number): Response {
   return new Response(JSON.stringify(data), {
@@ -180,6 +179,17 @@ function rsvpStatusOf(raw: unknown): "going" | "interested" | "notgoing" | null 
 /** The person's Techne session is gone (no OAuth row, or the PDS refused the token): sign in again. */
 class SessionGone extends Error {}
 
+/** Upstream PDS or token refresh is temporarily unavailable (keep the stored session intact). */
+class UpstreamUnavailable extends Error {}
+
+function pdsFetchErrorResponse(reason: PdsSessionFetchFailureReason): Response {
+  if (reason === "session_gone") {
+    return json({ error: "AuthRequired", message: "Please sign in with Techne again." }, 401);
+  }
+  // 502 like every other UpstreamUnavailable here: the frontend translates that status.
+  return json({ error: "UpstreamUnavailable", message: "Can't reach Techne right now." }, 502);
+}
+
 async function readOwnRsvp(
   env: RegenosAuthEnv,
   did: string,
@@ -191,9 +201,14 @@ async function readOwnRsvp(
   for (let page = 0; page < 10; page += 1) {
     const qs = new URLSearchParams({ repo: did, collection: RSVP_COLLECTION, limit: "100" });
     if (cursor) qs.set("cursor", cursor);
-    const res = await pdsSessionFetch(env, did, "GET", `/xrpc/com.atproto.repo.listRecords?${qs}`, { origin });
+    const fetched = await pdsSessionFetch(env, did, "GET", `/xrpc/com.atproto.repo.listRecords?${qs}`, { origin });
     // A failed read must not look like "no RSVP yet": the caller would mint a second record.
-    if (!res || res.status === 401) throw new SessionGone();
+    if (!fetched.ok) {
+      if (fetched.reason === "session_gone") throw new SessionGone();
+      throw new UpstreamUnavailable();
+    }
+    const res = fetched.response;
+    if (res.status === 401) throw new SessionGone();
     if (!res.ok) throw new Error(`listRecords ${res.status}`);
     const data = (await res.json().catch(() => ({}))) as { records?: RsvpRecordRow[]; cursor?: string };
     const rows = Array.isArray(data.records) ? data.records : [];
@@ -292,7 +307,11 @@ async function handleRsvp(request: Request, env: RegenosAuthEnv, base: string, u
     resolveEventCid(env, base, eventDid, eventRkey),
     readOwnRsvp(env, session.did, eventUri, origin).then(
       (found) => ({ ok: true as const, found }),
-      (err: unknown) => ({ ok: false as const, found: null, gone: err instanceof SessionGone }),
+      (err: unknown) => ({
+        ok: false as const,
+        found: null,
+        gone: err instanceof SessionGone,
+      }),
     ),
     readApprovalMode(base, eventDid, eventRkey),
   ]);
@@ -301,8 +320,7 @@ async function handleRsvp(request: Request, env: RegenosAuthEnv, base: string, u
   // Without the person's own RSVPs we can't tell an update from a first RSVP; writing anyway would
   // leave a second, contradicting record.
   if (!existing.ok) {
-    if (existing.gone) return json({ error: "AuthRequired", message: "Please sign in with Techne again." }, 401);
-    return json({ error: "UpstreamUnavailable", message: "Can't reach Techne right now." }, 502);
+    return pdsFetchErrorResponse(existing.gone ? "session_gone" : "unavailable");
   }
   const rkey = existing.found?.rkey ?? mintTid();
   const record = {
@@ -312,22 +330,18 @@ async function handleRsvp(request: Request, env: RegenosAuthEnv, base: string, u
     createdAt: new Date().toISOString(),
   };
 
-  let putRes: Response | null;
-  try {
-    putRes = await pdsSessionFetch(env, session.did, "POST", "/xrpc/com.atproto.repo.putRecord", {
-      origin,
-      contentType: "application/json",
-      body: JSON.stringify({
-        repo: session.did,
-        collection: RSVP_COLLECTION,
-        rkey,
-        record,
-      }),
-    });
-  } catch {
-    return json({ error: "UpstreamUnavailable", message: "Can't reach Techne right now." }, 502);
-  }
-  if (!putRes) return json({ error: "AuthRequired", message: "Please sign in with Techne again." }, 401);
+  const putFetched = await pdsSessionFetch(env, session.did, "POST", "/xrpc/com.atproto.repo.putRecord", {
+    origin,
+    contentType: "application/json",
+    body: JSON.stringify({
+      repo: session.did,
+      collection: RSVP_COLLECTION,
+      rkey,
+      record,
+    }),
+  });
+  if (!putFetched.ok) return pdsFetchErrorResponse(putFetched.reason);
+  const putRes = putFetched.response;
   if (!putRes.ok) {
     const errBody = (await putRes.json().catch(() => ({}))) as { error?: string; message?: string };
     return json(
@@ -488,18 +502,14 @@ export async function handleXrpcProxy(
       // let upstream validate malformed JSON
     }
 
-    let upstream: Response | null;
-    try {
-      upstream = await pdsSessionFetch(env, session.did, "POST", `/xrpc/${nsid}`, {
-        origin: publicOrigin(env, url),
-        contentType: "application/json",
-        proxy: platformProxyHeader(env),
-        body: postBody,
-      });
-    } catch {
-      return json({ error: "UpstreamUnavailable", message: "Can't reach Techne right now." }, 502);
-    }
-    if (!upstream) return json({ error: "AuthRequired", message: "Please sign in with Techne again." }, 401);
+    const fetched = await pdsSessionFetch(env, session.did, "POST", `/xrpc/${nsid}`, {
+      origin: publicOrigin(env, url),
+      contentType: "application/json",
+      proxy: platformProxyHeader(env),
+      body: postBody,
+    });
+    if (!fetched.ok) return pdsFetchErrorResponse(fetched.reason);
+    let upstream: Response = fetched.response;
 
     // If upstream PDS/AppView refuses the OAuth scope for a verified Builder+ writing to our
     // collective and the site service token is configured, fall back to the verified service token.
@@ -575,27 +585,23 @@ export async function handleXrpcProxy(
       if (problem) return json({ error: "InvalidRequest", message: problem }, 400);
     }
 
-    let upstream: Response | null;
-    try {
-      upstream = await pdsSessionFetch(
-        env,
-        session.did,
-        request.method as "GET" | "POST",
-        `/xrpc/${nsid}${url.search}`,
-        {
-          origin: publicOrigin(env, url),
-          contentType: request.method === "POST" ? "application/json" : undefined,
-          proxy: platformProxyHeader(env),
-          body: postBody,
-        },
-      );
-    } catch {
-      return json({ error: "UpstreamUnavailable", message: "Can't reach Techne right now." }, 502);
-    }
-    if (!upstream) return json({ error: "AuthRequired", message: "Please sign in with Techne again." }, 401);
+    const fetched = await pdsSessionFetch(
+      env,
+      session.did,
+      request.method as "GET" | "POST",
+      `/xrpc/${nsid}${url.search}`,
+      {
+        origin: publicOrigin(env, url),
+        contentType: request.method === "POST" ? "application/json" : undefined,
+        proxy: platformProxyHeader(env),
+        body: postBody,
+      },
+    );
+    if (!fetched.ok) return pdsFetchErrorResponse(fetched.reason);
+    const upstream = fetched.response;
 
     // If upstream PDS/AppView refuses circle scopes under OAuth, return a clear 403 instead of a misleading error.
-    if (upstream.status === 403) {
+    if (upstream.status === 401 || upstream.status === 403) {
       const errData = (await upstream.clone().json().catch(() => ({}))) as { error?: string; message?: string };
       if (errData.error && SCOPE_REFUSAL_CODES.has(errData.error)) {
         return json(

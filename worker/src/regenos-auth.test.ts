@@ -188,12 +188,64 @@ describe("XRPC surface backed by Techne OAuth", () => {
         if (u.pathname.endsWith("social.scenius.getEvent")) return Response.json({ cid: "bafycid1" });
         if (u.pathname.endsWith("social.scenius.getEventAttendance")) return Response.json({ attendance: "open" });
         if (u.pathname.endsWith("com.atproto.repo.listRecords")) return Response.json({ error: "InvalidToken" }, { status: 401 });
+        if (u.pathname.endsWith("/oauth/token")) return Response.json({ error: "invalid_grant" }, { status: 400 });
         return Response.json({});
       });
       const res = await rsvp({ eventDid: SCENE, eventRkey: "ev1", intent: "going" });
       expect(res.status).toBe(401);
       expect(await res.json()).toMatchObject({ error: "AuthRequired" });
       expect(puts()).toHaveLength(0);
+    });
+
+    it("returns 502 UpstreamUnavailable (not 401 AuthRequired) when token refresh fails transiently during RSVP", async () => {
+      upstreamFetch.mockImplementation(async (input: string | URL) => {
+        const u = new URL(String(input));
+        if (u.pathname.endsWith("social.scenius.getEvent")) return Response.json({ cid: "bafycid1" });
+        if (u.pathname.endsWith("social.scenius.getEventAttendance")) return Response.json({ attendance: "open" });
+        if (u.pathname.endsWith("com.atproto.repo.listRecords")) return Response.json({ error: "ExpiredToken" }, { status: 401 });
+        if (u.pathname.endsWith("/oauth/token")) return Response.json({ error: "temporarily_unavailable" }, { status: 503 });
+        return Response.json({});
+      });
+      const res = await rsvp({ eventDid: SCENE, eventRkey: "ev1", intent: "going" });
+      expect(res.status).toBe(502);
+      expect(await res.json()).toMatchObject({ error: "UpstreamUnavailable" });
+      expect(puts()).toHaveLength(0);
+      const row = await db.prepare("SELECT did FROM techne_oauth_sessions WHERE did = ?1").bind(MEMBER_DID).first<{ did: string }>();
+      expect(row?.did).toBe(MEMBER_DID);
+    });
+
+    it("returns 502 UpstreamUnavailable (not 401 AuthRequired) when refresh waiter times out on a stale lock", async () => {
+      let rsvpStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        rsvpStarted = resolve;
+      });
+      upstreamFetch.mockImplementation(async (input: string | URL) => {
+        const u = new URL(String(input));
+        if (u.pathname.endsWith("social.scenius.getEvent")) {
+          rsvpStarted();
+          return Response.json({ cid: "bafycid1" });
+        }
+        if (u.pathname.endsWith("social.scenius.getEventAttendance")) return Response.json({ attendance: "open" });
+        return Response.json({});
+      });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        await db
+          .prepare("UPDATE techne_oauth_sessions SET expires_at = ?2, refresh_lock_until = ?3 WHERE did = ?1")
+          .bind(MEMBER_DID, new Date(Date.now() - 10_000).toISOString(), new Date(Date.now() + 12_000).toISOString())
+          .run();
+        const pending = rsvp({ eventDid: SCENE, eventRkey: "ev1", intent: "going" });
+        await started;
+        await vi.advanceTimersByTimeAsync(8_500);
+        const res = await pending;
+        expect(res.status).toBe(502);
+        expect(await res.json()).toMatchObject({ error: "UpstreamUnavailable" });
+        expect(puts()).toHaveLength(0);
+        const row = await db.prepare("SELECT did FROM techne_oauth_sessions WHERE did = ?1").bind(MEMBER_DID).first<{ did: string }>();
+        expect(row?.did).toBe(MEMBER_DID);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("refuses an event it can't resolve instead of writing an RSVP with an empty CID", async () => {
@@ -370,6 +422,17 @@ describe("XRPC surface backed by Techne OAuth", () => {
       expect(await res.json()).toMatchObject({ error: "ScopeUnavailable" });
     });
 
+    it("treats a 401 scope refusal on circle methods as ScopeUnavailable, not 'signed out'", async () => {
+      upstreamFetch.mockImplementation(async (input: string | URL) => {
+        const s = String(input);
+        if (s.includes("getSceneMembers")) return Response.json({ members: [{ did: MEMBER_DID, role: "member" }] });
+        return Response.json({ error: "ScopeMissingError", message: "missing scope" }, { status: 401 });
+      });
+      const res = await profileCall("listCircleProfiles", undefined, `?collective=${SCENE}`);
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ error: "ScopeUnavailable" });
+    });
+
     it("passes a real circle denial through rather than calling it a scope problem", async () => {
       upstreamFetch.mockImplementation(async (input: string | URL) => {
         const s = String(input);
@@ -379,6 +442,20 @@ describe("XRPC surface backed by Techne OAuth", () => {
       const res = await profileCall("listCircleProfiles", undefined, `?collective=${SCENE}`);
       expect(res.status).toBe(403);
       expect(await res.json()).toMatchObject({ error: "NotAuthorized" });
+    });
+
+    it("returns 502 UpstreamUnavailable on circle calls when token refresh fails transiently", async () => {
+      upstreamFetch.mockImplementation(async (input: string | URL) => {
+        const u = new URL(String(input));
+        if (u.pathname.endsWith("getSceneMembers")) return Response.json({ members: [{ did: MEMBER_DID, role: "member" }] });
+        if (u.pathname.endsWith("/oauth/token")) return Response.json({ error: "server_error" }, { status: 503 });
+        return Response.json({ error: "ExpiredToken" }, { status: 401 });
+      });
+      const res = await profileCall("listCircleProfiles", undefined, `?collective=${SCENE}`);
+      expect(res.status).toBe(502);
+      expect(await res.json()).toMatchObject({ error: "UpstreamUnavailable" });
+      const row = await db.prepare("SELECT did FROM techne_oauth_sessions WHERE did = ?1").bind(MEMBER_DID).first<{ did: string }>();
+      expect(row?.did).toBe(MEMBER_DID);
     });
 
     it("pins profiles to our collective", async () => {
