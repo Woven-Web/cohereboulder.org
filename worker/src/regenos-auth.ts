@@ -177,6 +177,9 @@ function rsvpStatusOf(raw: unknown): "going" | "interested" | "notgoing" | null 
   return s === "going" || s === "interested" || s === "notgoing" ? s : null;
 }
 
+/** The person's Techne session is gone (no OAuth row, or the PDS refused the token): sign in again. */
+class SessionGone extends Error {}
+
 async function readOwnRsvp(
   env: RegenosAuthEnv,
   did: string,
@@ -189,7 +192,9 @@ async function readOwnRsvp(
     const qs = new URLSearchParams({ repo: did, collection: RSVP_COLLECTION, limit: "100" });
     if (cursor) qs.set("cursor", cursor);
     const res = await pdsSessionFetch(env, did, "GET", `/xrpc/com.atproto.repo.listRecords?${qs}`, { origin });
-    if (!res || !res.ok) return null;
+    // A failed read must not look like "no RSVP yet": the caller would mint a second record.
+    if (!res || res.status === 401) throw new SessionGone();
+    if (!res.ok) throw new Error(`listRecords ${res.status}`);
     const data = (await res.json().catch(() => ({}))) as { records?: RsvpRecordRow[]; cursor?: string };
     const rows = Array.isArray(data.records) ? data.records : [];
     for (const row of rows) {
@@ -285,12 +290,21 @@ async function handleRsvp(request: Request, env: RegenosAuthEnv, base: string, u
   const eventUri = `at://${eventDid}/${EVENT_COLLECTION}/${eventRkey}`;
   const [cid, existing, approvalOnly] = await Promise.all([
     resolveEventCid(env, base, eventDid, eventRkey),
-    readOwnRsvp(env, session.did, eventUri, origin).catch(() => null),
+    readOwnRsvp(env, session.did, eventUri, origin).then(
+      (found) => ({ ok: true as const, found }),
+      (err: unknown) => ({ ok: false as const, found: null, gone: err instanceof SessionGone }),
+    ),
     readApprovalMode(base, eventDid, eventRkey),
   ]);
-  // No CID means no live event to point at (ended, deleted, or unknown): a strongRef needs one.
+  // No CID means no event record to point at (deleted or unknown): a strongRef needs one.
   if (!cid) return json({ error: "EventNotFound", message: "That event isn't open for RSVPs." }, 404);
-  const rkey = existing?.rkey ?? mintTid();
+  // Without the person's own RSVPs we can't tell an update from a first RSVP; writing anyway would
+  // leave a second, contradicting record.
+  if (!existing.ok) {
+    if (existing.gone) return json({ error: "AuthRequired", message: "Please sign in with Techne again." }, 401);
+    return json({ error: "UpstreamUnavailable", message: "Can't reach Techne right now." }, 502);
+  }
+  const rkey = existing.found?.rkey ?? mintTid();
   const record = {
     $type: RSVP_COLLECTION,
     subject: { uri: eventUri, cid },

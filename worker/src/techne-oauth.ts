@@ -983,7 +983,7 @@ async function handleCallback(request: Request, env: TechneOAuthEnv, url: URL): 
          token_endpoint = excluded.token_endpoint,
          revocation_endpoint = excluded.revocation_endpoint,
          access_token = excluded.access_token,
-         refresh_token = COALESCE(excluded.refresh_token, techne_oauth_sessions.refresh_token),
+         refresh_token = excluded.refresh_token,
          expires_at = excluded.expires_at,
          dpop_jwk = excluded.dpop_jwk,
          dpop_nonce = excluded.dpop_nonce,
@@ -1179,18 +1179,24 @@ async function loadOAuthSession(db: D1Database, did: string): Promise<OAuthSessi
   }
 }
 
-const REFRESH_LOCK_MS = 15_000;
-const REFRESH_WAIT_MS = 4_000;
+const REFRESH_LOCK_MS = 20_000;
+// The claim holder can take two token calls of UPSTREAM_TIMEOUT_MS each (with the DPoP nonce retry).
+const REFRESH_WAIT_MS = 2 * UPSTREAM_TIMEOUT_MS + 1_000;
 const REFRESH_POLL_MS = 200;
 
-/** Wait for the isolate holding the refresh claim to store new tokens; null if it never does. */
-async function awaitOtherRefresh(db: D1Database, did: string, spent: string): Promise<OAuthSessionRow | null> {
+/**
+ * Wait for the isolate holding the refresh claim to finish. Its success shows as new tokens (the
+ * server may hand back the same refresh token, so the access token counts too); its failure as a
+ * released claim with the old tokens. null if it never finishes, or failed.
+ */
+async function awaitOtherRefresh(db: D1Database, did: string, spent: OAuthSessionRow): Promise<OAuthSessionRow | null> {
   const deadline = Date.now() + REFRESH_WAIT_MS;
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, REFRESH_POLL_MS));
     const row = await loadOAuthSession(db, did).catch(() => null);
     if (!row) return null;
-    if (row.refresh_token !== spent) return row;
+    if (row.refresh_token !== spent.refresh_token || row.access_token !== spent.access_token) return row;
+    if (!row.refresh_lock_until) return null;
   }
   return null;
 }
@@ -1223,7 +1229,7 @@ async function refreshOAuthSession(env: TechneOAuthEnv, session: OAuthSessionRow
       )
       .bind(session.did, spent, new Date(nowMs + REFRESH_LOCK_MS).toISOString(), new Date(nowMs).toISOString())
       .run();
-    if (!claim.meta?.changes) return awaitOtherRefresh(db, session.did, spent);
+    if (!claim.meta?.changes) return awaitOtherRefresh(db, session.did, latest);
 
     const release = () =>
       db

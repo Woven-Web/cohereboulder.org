@@ -169,6 +169,33 @@ describe("XRPC surface backed by Techne OAuth", () => {
       expect(await res.json()).toEqual({ state: "requested" });
     });
 
+    it("refuses to write when it can't read the person's existing RSVPs, rather than adding a second record", async () => {
+      upstreamFetch.mockImplementation(async (input: string | URL) => {
+        const u = new URL(String(input));
+        if (u.pathname.endsWith("social.scenius.getEvent")) return Response.json({ cid: "bafycid1" });
+        if (u.pathname.endsWith("social.scenius.getEventAttendance")) return Response.json({ attendance: "open" });
+        if (u.pathname.endsWith("com.atproto.repo.listRecords")) return Response.json({ error: "InternalServerError" }, { status: 500 });
+        return Response.json({});
+      });
+      const res = await rsvp({ eventDid: SCENE, eventRkey: "ev1", intent: "notgoing" });
+      expect(res.status).toBe(502);
+      expect(puts()).toHaveLength(0);
+    });
+
+    it("asks to sign in again when the PDS refuses the session, rather than calling it an outage", async () => {
+      upstreamFetch.mockImplementation(async (input: string | URL) => {
+        const u = new URL(String(input));
+        if (u.pathname.endsWith("social.scenius.getEvent")) return Response.json({ cid: "bafycid1" });
+        if (u.pathname.endsWith("social.scenius.getEventAttendance")) return Response.json({ attendance: "open" });
+        if (u.pathname.endsWith("com.atproto.repo.listRecords")) return Response.json({ error: "InvalidToken" }, { status: 401 });
+        return Response.json({});
+      });
+      const res = await rsvp({ eventDid: SCENE, eventRkey: "ev1", intent: "going" });
+      expect(res.status).toBe(401);
+      expect(await res.json()).toMatchObject({ error: "AuthRequired" });
+      expect(puts()).toHaveLength(0);
+    });
+
     it("refuses an event it can't resolve instead of writing an RSVP with an empty CID", async () => {
       upstreamFetch.mockImplementation(async (input: string | URL) => {
         const u = new URL(String(input));

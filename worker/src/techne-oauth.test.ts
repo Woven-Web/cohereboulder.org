@@ -52,7 +52,7 @@ function createMockPds() {
     email: "alice@example.org",
     emailConfirmed: true,
     accessToken: "at-initial-1",
-    refreshToken: "rt-initial-1",
+    refreshToken: "rt-initial-1" as string | null,
     refreshCount: 0,
     expiresIn: 3600,
     setMembershipCalls: [] as unknown[],
@@ -149,7 +149,7 @@ function createMockPds() {
       return new Response(
         JSON.stringify({
           access_token: seen.accessToken,
-          refresh_token: seen.refreshToken,
+          ...(seen.refreshToken ? { refresh_token: seen.refreshToken } : {}),
           token_type: "DPoP",
           sub: DID,
           scope: "atproto transition:email repo:community.lexicon.calendar.rsvp",
@@ -492,6 +492,25 @@ describe("OAuth PAR + PKCE + DPoP + callback + issuer verification", () => {
     expect(mock.seen.lastResourceAuth).toBe("DPoP at-winner");
   });
 
+  it("sees the claim holder's success even when the server hands back the same refresh token", async () => {
+    const env = makeEnv();
+    mock.seen.accessToken = "at-expired";
+    mock.seen.expiresIn = -10;
+    const { nonceCookie, state } = await startSignIn(env, "returnTo=%2Fevents");
+    const cbUrl = new URL(`${ORIGIN}/techne/callback?code=auth-code-1&state=${encodeURIComponent(state)}&iss=${encodeURIComponent(PDS)}`);
+    await handleTechneOAuth(new Request(cbUrl, { headers: { Cookie: nonceCookie } }), env, cbUrl);
+    await db.prepare("UPDATE techne_oauth_sessions SET refresh_lock_until = ?2 WHERE did = ?1").bind(DID, new Date(Date.now() + 10_000).toISOString()).run();
+    setTimeout(() => {
+      void db
+        .prepare("UPDATE techne_oauth_sessions SET access_token = 'at-same-rt', refresh_lock_until = NULL, expires_at = ?2 WHERE did = ?1")
+        .bind(DID, new Date(Date.now() + 3600_000).toISOString())
+        .run();
+    }, 300);
+    const res = await pdsSessionFetch(env, DID, "GET", "/xrpc/com.atproto.repo.listRecords?repo=" + DID);
+    expect(res?.status).toBe(200);
+    expect(mock.seen.lastResourceAuth).toBe("DPoP at-same-rt");
+  });
+
   it("revokes the grant a second sign-in replaces", async () => {
     const env = makeEnv();
     const signIn = async () => {
@@ -506,6 +525,22 @@ describe("OAuth PAR + PKCE + DPoP + callback + issuer verification", () => {
     expect(mock.seen.revokeCalls).toBe(1);
     const row = await db.prepare("SELECT refresh_token FROM techne_oauth_sessions WHERE did = ?1").bind(DID).first<{ refresh_token: string }>();
     expect(row?.refresh_token).toBe("rt-second-device");
+  });
+
+  it("does not keep a revoked refresh token when the new grant comes without one", async () => {
+    const env = makeEnv();
+    const signIn = async () => {
+      const { nonceCookie, state } = await startSignIn(env, "returnTo=%2Fevents");
+      const cbUrl = new URL(`${ORIGIN}/techne/callback?code=auth-code-1&state=${encodeURIComponent(state)}&iss=${encodeURIComponent(PDS)}`);
+      return (await handleTechneOAuth(new Request(cbUrl, { headers: { Cookie: nonceCookie } }), env, cbUrl))!;
+    };
+    await signIn();
+    mock.seen.refreshToken = null;
+    mock.seen.accessToken = "at-second";
+    await signIn();
+    expect(mock.seen.revokeCalls).toBe(1);
+    const row = await db.prepare("SELECT refresh_token FROM techne_oauth_sessions WHERE did = ?1").bind(DID).first<{ refresh_token: string | null }>();
+    expect(row?.refresh_token).toBeNull();
   });
 
   it("forgets the session when the refresh token is refused and nobody rotated it", async () => {
